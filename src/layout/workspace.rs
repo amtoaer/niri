@@ -3405,7 +3405,10 @@ impl<W: LayoutElement> Workspace<W> {
                 push(elem.into())
             });
             go.render_tab_indicator_slots(ctx.renderer, &mut |elem| push(elem.into()));
-            go.render_focus_rings(ctx.renderer, &mut |elem| push(elem.into()));
+            // In the open grid a sliding ring needs to cross other cells.
+            if go.is_fully_open() {
+                go.render_focus_rings(ctx.renderer, None, &mut |elem| push(elem.into()));
+            }
         }
 
         {
@@ -3418,6 +3421,15 @@ impl<W: LayoutElement> Workspace<W> {
                                suppress_decorations: bool,
                                suppress_shadow: bool,
                                ignore_alpha_animation: bool| {
+                // While entering or leaving the grid, windows still overlap. Queue the ring
+                // immediately before its own tile (front to back), behind higher windows.
+                // Keep it outside the tile transform so it retains its on-screen width.
+                if !go.is_fully_open() {
+                    go.render_focus_rings(ctx.renderer, Some(tile.window().id()), &mut |elem| {
+                        push(elem.into())
+                    });
+                }
+
                 let geo = base_xray_pos.pos_in_backdrop.upscale(overview_zoom);
                 let tile_visual_pos = item_visual_pos + tile_rel_pos.upscale(item_visual_scale);
                 let xray_pos = XrayPos::new(

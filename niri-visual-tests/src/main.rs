@@ -29,6 +29,8 @@ use crate::cases::window::Window;
 use crate::cases::TestCase;
 
 mod cases;
+#[cfg(test)]
+mod grid;
 mod smithay_view;
 mod test_window;
 

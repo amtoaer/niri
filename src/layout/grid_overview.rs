@@ -1141,13 +1141,17 @@ impl<W: LayoutElement> GridOverview<W> {
             .retain(|ring| ring.shown > 0. || ring.fade.is_some());
     }
 
-    /// Renders the focus rings of the grid cells.
+    /// Draw rings in workspace coordinates, either for one tile or for the open grid overlay.
     pub(super) fn render_focus_rings(
         &self,
         renderer: &mut impl NiriRenderer,
+        window: Option<&W::Id>,
         push: &mut dyn FnMut(FocusRingRenderElement),
     ) {
         for ring in &self.focus_rings {
+            if window.is_some_and(|id| id != &ring.window) {
+                continue;
+            }
             if let Some((rect, _)) = ring.rect {
                 ring.ring.render(renderer, rect.loc, push);
             }
