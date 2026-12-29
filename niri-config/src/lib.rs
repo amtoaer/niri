@@ -670,7 +670,7 @@ mod tests {
         assert!(shake.grow);
         assert_eq!(shake.zoom_factor, 3.);
         assert!(config.grid_overview.four_finger_swipe);
-        assert!(!config.grid_overview.default_mod_action);
+        assert!(config.grid_overview.default_mod_action);
     }
 
     #[test]
@@ -2485,7 +2485,7 @@ mod tests {
                 focus_follows_mouse: None,
                 grid_all_monitors: true,
                 four_finger_swipe: false,
-                default_mod_action: false,
+                default_mod_action: true,
                 minimized_highlight: GridMinimizedHighlight {
                     off: false,
                     color: Color {

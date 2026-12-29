@@ -377,7 +377,7 @@ impl Default for GridOverview {
             focus_follows_mouse: None,
             grid_all_monitors: true,
             four_finger_swipe: false,
-            default_mod_action: false,
+            default_mod_action: true,
             minimized_highlight: GridMinimizedHighlight::default(),
         }
     }

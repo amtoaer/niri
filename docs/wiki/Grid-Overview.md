@@ -2,13 +2,15 @@
 
 The grid shows the windows on the active workspace, including floating windows and minimized previews. By default, each monitor shows its own grid.
 
-The bundled configuration uses **Mod+G** to toggle the grid, **Mod+N** to minimize the focused window and **Mod+Shift+N** to restore the most recently minimized window. Existing configurations can add these lines to their `binds` block.
+In the bundled configuration, tap **Mod** to toggle the grid, press **Mod+O** to toggle the ordinary overview and **Mod+N** to minimize the focused window. Select a minimized window in the grid to restore it. To use these shortcuts in an existing configuration, update the corresponding entries in `binds`.
 
 ```kdl
 binds {
-    Mod+G repeat=false { toggle-grid-overview; }
+    Mod {
+        release { toggle-grid-overview; }
+    }
+    Mod+O repeat=false { toggle-overview; }
     Mod+N repeat=false { minimize-window; }
-    Mod+Shift+N repeat=false { unminimize-window; }
 }
 ```
 
@@ -24,7 +26,9 @@ The window rules `open-minimized true` and `ignore-grid-overview true` respectiv
 
 ## Configuration
 
-The ordinary overview keeps its four-finger swipe and its default **Mod** release binding. Set `four-finger-swipe true` to use the swipe for the grid. To open the grid on a bare **Mod** tap, replace `toggle-overview` with `toggle-grid-overview` inside the existing release binding. Alternatively, `default-mod-action true` enables this behavior when **Mod** has no binding.
+With `default-mod-action true` (the default), tapping **Mod** toggles the grid even without an explicit binding. An existing **Mod** binding takes precedence. To disable the tap, remove the **Mod** binding and set `default-mod-action false` in `grid-overview`.
+
+A four-finger swipe up opens the ordinary overview by default. Set `four-finger-swipe true` to use the swipe for the grid.
 
 The following example opens the grid only on the active monitor, enables pointer navigation after 8 logical pixels of motion and slides the focus ring when the selection changes. The other ring transitions are `"grow"` (the default) and `"none"`. During entry and exit, the ring follows the stacking order of its window.
 

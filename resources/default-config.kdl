@@ -411,11 +411,12 @@ binds {
     // Open/close the Overview: a zoomed-out view of workspaces and windows.
     // You can also move the mouse into the top-left hot corner,
     // or do a four-finger swipe up on a touchpad.
-    //
-    // This is a release bind.
-    // Press and release Mod by itself to trigger it.
+    Mod+O repeat=false { toggle-overview; }
+
+    // Tap Mod alone to toggle the grid overview. To disable this shortcut,
+    // remove this binding and set default-mod-action false in grid-overview.
     Mod {
-        release { toggle-overview; }
+        release { toggle-grid-overview; }
     }
 
     // You can also bind both press and release actions like so.
@@ -427,14 +428,12 @@ binds {
     //     release { spawn "notify-send" "Disable push-to-talk!"; }
     // }
 
-    // Show windows in a grid. Choose a minimized window there to restore it.
-    Mod+G repeat=false { toggle-grid-overview; }
-    Mod+N repeat=false { minimize-window; }
-    Mod+Shift+N repeat=false { unminimize-window; }
-
     // Next, we've got our standard set of binds to close, focus, and move windows.
     Mod+Q repeat=false { close-window; }
     Alt+F4 repeat=false { close-window; }
+
+    // Minimize the focused window. Select it in the grid to restore it.
+    Mod+N repeat=false { minimize-window; }
 
     // Window columns are an important "building block" in niri,
     // and many binds operate on columns rather than individual windows.

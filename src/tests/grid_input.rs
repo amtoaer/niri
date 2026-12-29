@@ -48,7 +48,6 @@ struct SetUp {
 fn set_up() -> SetUp {
     let config = Config::parse_mem(
         r##"
-        grid-overview { default-mod-action true; }
         window-rule {
             match title="ignored"
             open-floating true
@@ -489,8 +488,36 @@ fn set_up_mod_tap(config: &str) -> (Fixture, ClientId) {
 }
 
 #[test]
+fn bundled_overview_and_minimize_bindings() {
+    let (mut f, id) = set_up_mod_tap(include_str!("../../resources/default-config.kdl"));
+    let window = f.niri().layout.focus().unwrap().window.clone();
+
+    // Mod+N minimizes the window without also opening the grid on release.
+    press_key(&mut f, "LWIN", KeyState::Pressed);
+    tap_key(&mut f, id, "AB06");
+    press_key(&mut f, "LWIN", KeyState::Released);
+    f.roundtrip(id);
+    assert!(f.niri().layout.is_window_minimized(&window));
+    assert!(!f.niri().layout.is_grid_overview_open());
+
+    tap_key(&mut f, id, "LWIN");
+    assert!(f.niri().layout.is_grid_overview_open());
+    tap_key(&mut f, id, "RTRN");
+    assert!(!f.niri().layout.is_window_minimized(&window));
+    assert!(!f.niri().layout.is_grid_overview_open());
+
+    // Mod+O opens the ordinary overview.
+    press_key(&mut f, "LWIN", KeyState::Pressed);
+    tap_key(&mut f, id, "AD09");
+    press_key(&mut f, "LWIN", KeyState::Released);
+    f.roundtrip(id);
+    assert!(f.niri().layout.is_overview_open());
+    assert!(!f.niri().layout.is_grid_overview_open());
+}
+
+#[test]
 fn default_mod_tap_toggles_grid() {
-    let (mut f, id) = set_up_mod_tap("grid-overview { default-mod-action true; }");
+    let (mut f, id) = set_up_mod_tap("");
 
     tap_key(&mut f, id, "LWIN");
     assert!(f.niri().layout.is_grid_overview_open());
@@ -501,7 +528,7 @@ fn default_mod_tap_toggles_grid() {
 
 #[test]
 fn default_mod_tap_is_cancelled_by_other_keys() {
-    let (mut f, id) = set_up_mod_tap("grid-overview { default-mod-action true; }");
+    let (mut f, id) = set_up_mod_tap("");
 
     // Mod+A is not bound, so it reaches the client, but it still isn't a tap.
     press_key(&mut f, "LWIN", KeyState::Pressed);
@@ -522,7 +549,6 @@ fn default_mod_tap_is_cancelled_by_other_keys() {
 fn default_mod_tap_yields_to_mod_bind() {
     let (mut f, id) = set_up_mod_tap(
         r##"
-        grid-overview { default-mod-action true; }
         binds {
             Mod {
                 release { open-overview; }
@@ -537,8 +563,8 @@ fn default_mod_tap_yields_to_mod_bind() {
 }
 
 #[test]
-fn bare_mod_tap_is_unchanged_by_default() {
-    let (mut f, id) = set_up_mod_tap("");
+fn default_mod_tap_can_be_disabled() {
+    let (mut f, id) = set_up_mod_tap("grid-overview { default-mod-action false; }");
     tap_key(&mut f, id, "LWIN");
     assert!(!f.niri().layout.is_grid_overview_open());
 }
