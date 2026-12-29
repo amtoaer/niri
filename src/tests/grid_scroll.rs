@@ -1,4 +1,5 @@
 use client::ClientId;
+use niri_config::Config;
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Anchor;
 use smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
@@ -11,7 +12,11 @@ use crate::tests::client::LayerConfigureProps;
 // Sets up a fixture with one output, a window, a 50 px tall bar on the top layer, the grid
 // overview open, and a virtual pointer.
 fn set_up() -> (Fixture, ClientId, ZwlrVirtualPointerV1) {
-    let mut f = Fixture::new();
+    set_up_with_config(Config::default())
+}
+
+fn set_up_with_config(config: Config) -> (Fixture, ClientId, ZwlrVirtualPointerV1) {
+    let mut f = Fixture::with_config(config);
     f.add_output(1, (1920, 1080));
     let id = f.add_client();
 
@@ -60,11 +65,21 @@ fn active_workspace_idx(f: &mut Fixture) -> usize {
     layout.find_workspace_by_id(id).unwrap().0
 }
 
-// Scrolls the mouse wheel one notch down at the given position.
-fn wheel_down_at(f: &mut Fixture, id: ClientId, pointer: &ZwlrVirtualPointerV1, pos: (f64, f64)) {
+fn wheel_at(
+    f: &mut Fixture,
+    id: ClientId,
+    pointer: &ZwlrVirtualPointerV1,
+    pos: (f64, f64),
+    steps: i32,
+) {
     f.niri_state().move_cursor(Point::from(pos));
 
-    pointer.axis_discrete(0, wl_pointer::Axis::VerticalScroll, 15., 1);
+    pointer.axis_discrete(
+        0,
+        wl_pointer::Axis::VerticalScroll,
+        15. * f64::from(steps),
+        steps,
+    );
     pointer.axis_source(wl_pointer::AxisSource::Wheel);
     pointer.frame();
     f.roundtrip(id);
@@ -75,7 +90,7 @@ fn wheel_over_bar_does_not_switch_workspace() {
     let (mut f, id, pointer) = set_up();
     assert_eq!(active_workspace_idx(&mut f), 0);
 
-    wheel_down_at(&mut f, id, &pointer, (960., 25.));
+    wheel_at(&mut f, id, &pointer, (960., 25.), 1);
     assert_eq!(active_workspace_idx(&mut f), 0);
 }
 
@@ -84,8 +99,56 @@ fn wheel_over_grid_switches_workspace() {
     let (mut f, id, pointer) = set_up();
     assert_eq!(active_workspace_idx(&mut f), 0);
 
-    wheel_down_at(&mut f, id, &pointer, (960., 600.));
+    wheel_at(&mut f, id, &pointer, (960., 600.), 1);
     assert_eq!(active_workspace_idx(&mut f), 1);
+    f.niri_complete_animations();
+    wheel_at(&mut f, id, &pointer, (960., 600.), -1);
+    assert_eq!(active_workspace_idx(&mut f), 0);
+}
+
+// Some shells use a full-screen background surface to receive desktop clicks.
+fn add_desktop_background(f: &mut Fixture, id: ClientId) {
+    let layer = f
+        .client(id)
+        .create_layer(None, Layer::Background, "desktop-input");
+    let surface = layer.surface.clone();
+    layer.set_configure_props(LayerConfigureProps {
+        anchor: Some(Anchor::all()),
+        size: Some((0, 0)),
+        exclusive_zone: Some(-1),
+        ..Default::default()
+    });
+    layer.commit();
+    f.roundtrip(id);
+    let layer = f.client(id).layer(&surface);
+    layer.attach_new_buffer();
+    layer.set_size(1920, 1080);
+    layer.ack_last_and_commit();
+    f.double_roundtrip(id);
+    f.niri_complete_animations();
+}
+
+#[test]
+fn wheel_returns_from_empty_workspace_over_desktop_background() {
+    for (empty_above, steps) in [(false, 1), (true, -1)] {
+        let mut config = Config::default();
+        config.layout.empty_workspace_above_first = empty_above;
+        let (mut f, id, pointer) = set_up_with_config(config);
+        add_desktop_background(&mut f, id);
+
+        // Keep the pointer still. The grid cell gives way to the desktop background.
+        let start = active_workspace_idx(&mut f);
+        let pos = (960., 565.);
+        assert!(f.niri().contents_under(pos.into()).window.is_some());
+        wheel_at(&mut f, id, &pointer, pos, steps);
+        f.niri_complete_animations();
+        assert!(!f.niri().layout.active_workspace().unwrap().has_windows());
+        assert!(f.niri().contents_under(pos.into()).layer.is_some());
+
+        wheel_at(&mut f, id, &pointer, pos, -steps);
+        assert_eq!(active_workspace_idx(&mut f), start);
+        assert!(f.niri().layout.is_grid_overview_open());
+    }
 }
 
 #[test]
@@ -130,7 +193,7 @@ fn wheel_over_dragged_window_switches_workspace() {
 
     // The wheel over the dragged window used to do nothing, as if the window were not part of
     // the grid.
-    wheel_down_at(&mut f, id, &pointer, pos);
+    wheel_at(&mut f, id, &pointer, pos, 1);
     assert_eq!(active_workspace_idx(&mut f), 1);
 }
 

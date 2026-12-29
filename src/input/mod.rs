@@ -4094,6 +4094,14 @@ impl State {
                 .niri
                 .mods_with_vertical_wheel_binds
                 .contains(&modifiers);
+            // Shells can cover the desktop with a background surface for clicks. Treat it
+            // as empty grid space for scrolling, but let its popups keep their own input.
+            let over_non_grid_layer = contents.layer.as_ref().is_some_and(|layer| {
+                layer.layer() != Layer::Background
+                    || contents.surface.as_ref().is_some_and(|(surface, _)| {
+                        self.niri.root_surface.get(surface).unwrap_or(surface) != layer.wl_surface()
+                    })
+            });
             let should_handle_grid_workspace_scroll = grid_should_handle_workspace_wheel(
                 contents
                     .output
@@ -4104,7 +4112,7 @@ impl State {
                 self.niri.screenshot_ui.is_open()
                     || self.niri.is_locked()
                     || self.niri.exit_confirm_dialog.is_open(),
-                contents.layer.is_some()
+                over_non_grid_layer
                     || contents.window.as_ref().is_some_and(|(window, _)| {
                         !self.niri.layout.window_is_in_open_grid_overview(window)
                     }),
@@ -6257,9 +6265,8 @@ fn grid_should_handle_empty_click(
 
 /// Whether an unbound wheel scroll in the grid overview should switch workspaces.
 ///
-/// `is_grid_overview_open` is about the output under the pointer. Surfaces that aren't part of
-/// the grid keep their scrolling: layer-shell surfaces such as bars, matching how a click on them
-/// doesn't close the grid overview, and `ignore-grid-overview` windows.
+/// `is_grid_overview_open` is about the output under the pointer. Bars, popups and
+/// `ignore-grid-overview` windows keep their scrolling even when the grid is open.
 fn grid_should_handle_workspace_wheel(
     is_grid_overview_open: bool,
     is_overview_open: bool,
@@ -6960,7 +6967,7 @@ mod tests {
             Modifiers::empty(),
             false,
         ));
-        // Pointer over a bar, another layer-shell surface or an ignore-grid-overview window.
+        // Pointer over a bar, a popup or an ignore-grid-overview window.
         assert!(!grid_should_handle_workspace_wheel(
             true,
             false,

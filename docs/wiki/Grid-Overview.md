@@ -21,6 +21,7 @@ binds {
 - Minimized windows appear dimmed with a frame. Choosing one restores it. Closing the grid with a minimized cell selected also restores that window.
 - Press **Mod+N** on a minimized cell to restore it and keep the grid open. Press it again to minimize the window in place.
 - Drag a window to rearrange it. Middle-click a cell to close its window.
+- Scroll the mouse wheel over the grid or desktop background to switch workspaces, including empty ones. Bars, popups and windows excluded from the grid keep their own scrolling.
 
 The window rules `open-minimized true` and `ignore-grid-overview true` respectively start a window minimized and keep a floating window outside the grid. A minimized window still appears in the grid so it can be restored.
 
