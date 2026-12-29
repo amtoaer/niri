@@ -83,6 +83,7 @@ pub struct Config {
     pub blur: Blur,
     pub gestures: Gestures,
     pub overview: Overview,
+    pub grid_overview: GridOverview,
     pub environment: Environment,
     pub xwayland_satellite: XwaylandSatellite,
     pub window_rules: Vec<WindowRule>,
@@ -204,6 +205,7 @@ where
                 "blur" => m_merge!(blur),
                 "gestures" => m_merge!(gestures),
                 "overview" => m_merge!(overview),
+                "grid-overview" => m_merge!(grid_overview),
                 "xwayland-satellite" => m_merge!(xwayland_satellite),
                 "switch-events" => m_merge!(switch_events),
                 "debug" => m_merge!(debug),
@@ -651,6 +653,212 @@ mod tests {
         Config::parse_mem(text)
             .map_err(miette::Report::new)
             .unwrap()
+    }
+
+    #[test]
+    fn cursor_shake_and_grid_controls() {
+        let off = do_parse("cursor { shake-to-enlarge { off; }; }");
+        assert!(off.cursor.shake_to_enlarge.unwrap().off);
+        let config = do_parse(
+            r#"
+            cursor { shake-to-enlarge { on; zoom-factor 3; grow; }; }
+            grid-overview { four-finger-swipe true; }
+        "#,
+        );
+        let shake = config.cursor.shake_to_enlarge.unwrap();
+        assert!(!shake.off);
+        assert!(shake.grow);
+        assert_eq!(shake.zoom_factor, 3.);
+        assert!(config.grid_overview.four_finger_swipe);
+        assert!(!config.grid_overview.default_mod_action);
+    }
+
+    #[test]
+    fn grid_overview_padding_parses_uniform_value() {
+        let config = Config::parse_mem(
+            r#"
+            grid-overview {
+                padding 42
+            }
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.grid_overview.padding.left, 42.);
+        assert_eq!(config.grid_overview.padding.right, 42.);
+        assert_eq!(config.grid_overview.padding.top, 42.);
+        assert_eq!(config.grid_overview.padding.bottom, 42.);
+    }
+
+    #[test]
+    fn grid_overview_padding_parses_per_edge_values() {
+        let config = Config::parse_mem(
+            r#"
+            grid-overview {
+                padding {
+                    left 1
+                    right 2
+                    top 3
+                    bottom 4
+                }
+            }
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.grid_overview.padding.left, 1.);
+        assert_eq!(config.grid_overview.padding.right, 2.);
+        assert_eq!(config.grid_overview.padding.top, 3.);
+        assert_eq!(config.grid_overview.padding.bottom, 4.);
+    }
+
+    #[test]
+    fn grid_overview_focus_settings_parse() {
+        let config = Config::parse_mem("").unwrap();
+        assert_eq!(config.grid_overview.focus_ring_width, None);
+        assert_eq!(config.grid_overview.focus_follows_mouse, None);
+
+        let config = Config::parse_mem(
+            r#"
+            grid-overview {
+                focus-ring-width 6
+                focus-follows-mouse
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.grid_overview.focus_ring_width, Some(6.));
+        let ffm = config.grid_overview.focus_follows_mouse.unwrap();
+        assert_eq!(ffm.min_distance(), 8.);
+
+        let config = Config::parse_mem(
+            r#"
+            grid-overview {
+                focus-follows-mouse min-distance=20
+            }
+            "#,
+        )
+        .unwrap();
+        let ffm = config.grid_overview.focus_follows_mouse.unwrap();
+        assert_eq!(ffm.min_distance(), 20.);
+    }
+
+    #[test]
+    fn grid_overview_focus_ring_transition_parses() {
+        let config = Config::parse_mem("").unwrap();
+        assert_eq!(
+            config.grid_overview.focus_ring_transition,
+            GridFocusRingTransition::Grow
+        );
+
+        for (name, expected) in [
+            ("none", GridFocusRingTransition::None),
+            ("grow", GridFocusRingTransition::Grow),
+            ("slide", GridFocusRingTransition::Slide),
+        ] {
+            let config = Config::parse_mem(&format!(
+                "grid-overview {{ focus-ring-transition \"{name}\"; }}"
+            ))
+            .unwrap();
+            assert_eq!(config.grid_overview.focus_ring_transition, expected);
+        }
+
+        let config = Config::parse_mem(
+            r#"
+            animations {
+                focus-ring {
+                    duration-ms 100
+                    curve "linear"
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.animations.focus_ring.0.kind,
+            animations::Kind::Easing(animations::EasingParams {
+                duration_ms: 100,
+                curve: animations::Curve::Linear,
+            })
+        );
+    }
+
+    #[test]
+    fn grid_overview_minimized_highlight_parses() {
+        let config = Config::parse_mem(
+            r##"
+            grid-overview {
+                minimized-highlight {
+                    color "#ff0000"
+                    urgent-color "#00ff00"
+                    padding 12
+                    corner-radius 4
+                    dim 0.6
+                }
+            }
+            "##,
+        )
+        .unwrap();
+
+        let highlight = config.grid_overview.minimized_highlight;
+        assert!(!highlight.off);
+        assert_eq!(highlight.dim, 0.6);
+        assert_eq!(highlight.color, Color::from_rgba8_unpremul(255, 0, 0, 255));
+        assert_eq!(
+            highlight.urgent_color,
+            Color::from_rgba8_unpremul(0, 255, 0, 255)
+        );
+        assert_eq!(highlight.padding, 12.);
+        assert_eq!(highlight.corner_radius, Some(4.));
+
+        let config = Config::parse_mem("").unwrap();
+        assert_eq!(config.grid_overview.minimized_highlight.dim, 0.4);
+        assert_eq!(config.grid_overview.minimized_highlight.corner_radius, None);
+    }
+
+    #[test]
+    fn grid_overview_minimized_highlight_off_parses() {
+        let config = Config::parse_mem(
+            r##"
+            grid-overview {
+                minimized-highlight {
+                    off
+                }
+            }
+            "##,
+        )
+        .unwrap();
+
+        assert!(config.grid_overview.minimized_highlight.off);
+    }
+
+    #[test]
+    fn grid_overview_minimized_highlight_on_overrides_earlier_off() {
+        // Like an included file turning it off, then a later one turning it back on.
+        let off = Config::parse_mem("grid-overview { minimized-highlight { off; }; }").unwrap();
+        let on = GridMinimizedHighlightPart {
+            on: true,
+            ..Default::default()
+        };
+
+        let mut highlight = off.grid_overview.minimized_highlight;
+        assert!(highlight.off);
+        highlight.merge_with(&on);
+        assert!(!highlight.off);
+    }
+
+    #[test]
+    fn grid_overview_grid_all_monitors_parses() {
+        let config = Config::parse_mem(
+            r#"
+            grid-overview {
+                grid-all-monitors false
+            }
+            "#,
+        )
+        .unwrap();
+
+        assert!(!config.grid_overview.grid_all_monitors);
     }
 
     #[test]
@@ -1379,6 +1587,7 @@ mod tests {
                 open-fullscreen false
                 open-floating false
                 open-focused true
+                ignore-grid-overview true
                 default-window-height { fixed 500; }
                 default-column-display "tabbed"
                 default-floating-position x=100 y=-200 relative-to="bottom-left"
@@ -2007,6 +2216,16 @@ mod tests {
                 hide_after_inactive_ms: Some(
                     3000,
                 ),
+                shake_to_enlarge: Some(
+                    ShakeToEnlarge {
+                        off: false,
+                        zoom_factor: 5.0,
+                        hold_duration_ms: 1500,
+                        threshold: 2000.0,
+                        grow: false,
+                        grow_speed: 0.01,
+                    },
+                ),
             },
             screenshot_path: ScreenshotPath(
                 Some(
@@ -2150,6 +2369,29 @@ mod tests {
                         ),
                     },
                 ),
+                grid_overview_open_close: GridOverviewOpenCloseAnim(
+                    Animation {
+                        off: false,
+                        kind: Spring(
+                            SpringParams {
+                                damping_ratio: 1.0,
+                                stiffness: 800,
+                                epsilon: 0.0001,
+                            },
+                        ),
+                    },
+                ),
+                focus_ring: FocusRingAnim(
+                    Animation {
+                        off: false,
+                        kind: Easing(
+                            EasingParams {
+                                duration_ms: 300,
+                                curve: EaseOutCubic,
+                            },
+                        ),
+                    },
+                ),
                 recent_windows_close: RecentWindowsCloseAnim(
                     Animation {
                         off: true,
@@ -2158,6 +2400,18 @@ mod tests {
                                 damping_ratio: 1.0,
                                 stiffness: 800,
                                 epsilon: 0.001,
+                            },
+                        ),
+                    },
+                ),
+                cursor_enlarge: CursorEnlargeAnim(
+                    Animation {
+                        off: false,
+                        kind: Spring(
+                            SpringParams {
+                                damping_ratio: 0.82,
+                                stiffness: 400,
+                                epsilon: 0.0001,
                             },
                         ),
                     },
@@ -2215,6 +2469,40 @@ mod tests {
                         b: 0.0,
                         a: 0.3137255,
                     },
+                },
+            },
+            grid_overview: GridOverview {
+                gap: 16.0,
+                padding: GridOverviewPadding {
+                    left: 80.0,
+                    right: 80.0,
+                    top: 80.0,
+                    bottom: 80.0,
+                },
+                min_scale: 0.08,
+                focus_ring_width: None,
+                focus_ring_transition: Grow,
+                focus_follows_mouse: None,
+                grid_all_monitors: true,
+                four_finger_swipe: false,
+                default_mod_action: false,
+                minimized_highlight: GridMinimizedHighlight {
+                    off: false,
+                    color: Color {
+                        r: 0.6,
+                        g: 0.6,
+                        b: 0.6,
+                        a: 0.7019608,
+                    },
+                    urgent_color: Color {
+                        r: 1.0,
+                        g: 0.6,
+                        b: 0.6,
+                        a: 1.0,
+                    },
+                    padding: 6.0,
+                    corner_radius: None,
+                    dim: 0.4,
                 },
             },
             environment: Environment(
@@ -2314,6 +2602,7 @@ mod tests {
                     open_floating: Some(
                         false,
                     ),
+                    open_minimized: None,
                     open_focused: Some(
                         true,
                     ),
@@ -2410,6 +2699,9 @@ mod tests {
                         ),
                     ),
                     tiled_state: None,
+                    ignore_grid_overview: Some(
+                        true,
+                    ),
                     offscreen_fps: None,
                     background_effect: BackgroundEffectRule {
                         xray: None,

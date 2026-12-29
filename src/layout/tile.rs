@@ -35,11 +35,28 @@ use crate::utils::{
     baba_is_float_offset, round_logical_in_physical, round_logical_in_physical_max1,
 };
 
+static MINIMIZE_SEQ_COUNTER: crate::utils::id::IdCounter = crate::utils::id::IdCounter::new();
+
+/// Returns the next most-recently-minimized ordering value.
+pub(super) fn next_minimize_seq() -> u64 {
+    MINIMIZE_SEQ_COUNTER.next()
+}
+
 /// Toplevel window with decorations.
 #[derive(Debug)]
 pub struct Tile<W: LayoutElement> {
     /// The toplevel window itself.
     window: W,
+
+    /// Monotonic sequence number assigned when this tile's window was minimized, if it is.
+    ///
+    /// The minimized state itself lives on the window ([`LayoutElement::is_minimized`]); this
+    /// sequence provides most-recently-minimized ordering for restore.
+    pub(super) minimized_at: Option<u64>,
+
+    /// Where in the view this tile was, if its window was the last one shown when it was
+    /// minimized.
+    pub(super) minimized_x: Option<f64>,
 
     /// The border around the window.
     border: FocusRing,
@@ -195,6 +212,8 @@ impl<W: LayoutElement> Tile<W> {
 
         Self {
             window,
+            minimized_at: None,
+            minimized_x: None,
             border: FocusRing::new(border_config.into()),
             focus_ring: FocusRing::new(focus_ring_config),
             shadow: Shadow::new(shadow_config),
@@ -451,6 +470,17 @@ impl<W: LayoutElement> Tile<W> {
 
     pub fn are_animations_ongoing(&self) -> bool {
         self.are_transitions_ongoing() || self.window.rules().baba_is_float == Some(true)
+    }
+
+    /// The scale and the opacity of the window opening animation, if one is ongoing.
+    pub fn open_animation_scale_and_alpha(&self) -> Option<(f64, f64)> {
+        self.open_animation
+            .as_ref()
+            .map(|open| open.scale_and_alpha())
+    }
+
+    pub fn has_open_animation(&self) -> bool {
+        self.open_animation.is_some()
     }
 
     pub fn are_transitions_ongoing(&self) -> bool {
@@ -732,7 +762,7 @@ impl<W: LayoutElement> Tile<W> {
         }
     }
 
-    fn expanded_progress(&self) -> f64 {
+    pub fn expanded_progress(&self) -> f64 {
         if let Some(resize) = &self.resize_animation {
             if let Some(anim) = &resize.expanded_progress {
                 return anim.clamped_value().clamp(0., 1.);
@@ -874,6 +904,14 @@ impl<W: LayoutElement> Tile<W> {
         }
 
         size
+    }
+
+    /// Corner radius of the tile's outline, which its focus ring goes around.
+    pub fn outline_corner_radius(&self) -> CornerRadius {
+        let border_width = self.visual_border_width().unwrap_or(0.);
+        self.window
+            .geometry_corner_radius()
+            .expanded_by(border_width as f32)
     }
 
     pub fn animated_tile_size(&self) -> Size<f64, Logical> {
@@ -1360,10 +1398,33 @@ impl<W: LayoutElement> Tile<W> {
 
     pub fn render<R: NiriRenderer>(
         &self,
+        ctx: RenderCtx<R>,
+        location: Point<f64, Logical>,
+        xray_pos: XrayPos,
+        focus_ring: bool,
+        push: &mut dyn FnMut(TileRenderElement<R>),
+    ) {
+        self.render_with_alpha_animations(ctx, location, xray_pos, focus_ring, true, push);
+    }
+
+    pub fn render_ignoring_alpha_animation<R: NiriRenderer>(
+        &self,
+        ctx: RenderCtx<R>,
+        location: Point<f64, Logical>,
+        xray_pos: XrayPos,
+        focus_ring: bool,
+        push: &mut dyn FnMut(TileRenderElement<R>),
+    ) {
+        self.render_with_alpha_animations(ctx, location, xray_pos, focus_ring, false, push);
+    }
+
+    fn render_with_alpha_animations<R: NiriRenderer>(
+        &self,
         mut ctx: RenderCtx<R>,
         location: Point<f64, Logical>,
         xray_pos: XrayPos,
         focus_ring: bool,
+        alpha_animations: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
         if ctx.target.should_hide(self.window.rules().block_out_from) {
@@ -1374,10 +1435,13 @@ impl<W: LayoutElement> Tile<W> {
 
         let scale = Scale::from(self.scale);
 
-        let tile_alpha = self
-            .alpha_animation
-            .as_ref()
-            .map_or(1., |alpha| alpha.anim.clamped_value()) as f32;
+        let tile_alpha = if alpha_animations {
+            self.alpha_animation
+                .as_ref()
+                .map_or(1., |alpha| alpha.anim.clamped_value()) as f32
+        } else {
+            1.
+        };
 
         let mut pushed = false;
         self.window().set_offscreen_data(None);
@@ -1409,27 +1473,29 @@ impl<W: LayoutElement> Tile<W> {
                     warn!("error rendering window opening animation: {err:?}");
                 }
             }
-        } else if let Some(alpha) = &self.alpha_animation {
-            let mut ctx = ctx.as_gles();
-            let mut elements = Vec::new();
-            self.render_inner(
-                ctx.r(),
-                Point::new(0., 0.),
-                xray_pos,
-                focus_ring,
-                &mut |elem| elements.push(elem),
-            );
-            match alpha.offscreen.render(ctx.renderer, scale, &elements) {
-                Ok((elem, _sync, data)) => {
-                    let offset = elem.offset();
-                    let elem = elem.with_alpha(tile_alpha).with_offset(location + offset);
+        } else if alpha_animations {
+            if let Some(alpha) = &self.alpha_animation {
+                let mut ctx = ctx.as_gles();
+                let mut elements = Vec::new();
+                self.render_inner(
+                    ctx.r(),
+                    Point::new(0., 0.),
+                    xray_pos,
+                    focus_ring,
+                    &mut |elem| elements.push(elem),
+                );
+                match alpha.offscreen.render(ctx.renderer, scale, &elements) {
+                    Ok((elem, _sync, data)) => {
+                        let offset = elem.offset();
+                        let elem = elem.with_alpha(tile_alpha).with_offset(location + offset);
 
-                    self.window().set_offscreen_data(Some(data));
-                    push(elem.into());
-                    pushed = true;
-                }
-                Err(err) => {
-                    warn!("error rendering tile to offscreen for alpha animation: {err:?}");
+                        self.window().set_offscreen_data(Some(data));
+                        push(elem.into());
+                        pushed = true;
+                    }
+                    Err(err) => {
+                        warn!("error rendering tile to offscreen for alpha animation: {err:?}");
+                    }
                 }
             }
         }

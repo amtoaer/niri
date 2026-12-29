@@ -4,6 +4,7 @@ use std::env;
 use std::fs::File;
 use std::io::Read;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
 use smithay::backend::allocator::Fourcc;
@@ -314,5 +315,135 @@ impl XCursor {
     /// Get hotspot for the given `image`.
     pub fn hotspot(image: &Image) -> Point<i32, Physical> {
         (image.xhot as i32, image.yhot as i32).into()
+    }
+}
+
+/// Tracks recent back-and-forth pointer movement in logical pixels.
+#[derive(Default)]
+pub struct CursorShake {
+    last_motion: Option<Instant>,
+    distance: f64,
+    displacement: Point<f64, Logical>,
+    pub(crate) animation: Option<crate::animation::Animation>,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) timer: Option<smithay::reexports::calloop::RegistrationToken>,
+}
+
+impl CursorShake {
+    /// Returns the zoom requested by a shake, if any.
+    pub(crate) fn motion(
+        &mut self,
+        now: Instant,
+        delta: Point<f64, Logical>,
+        config: niri_config::ShakeToEnlarge,
+    ) -> Option<f64> {
+        if config.off || delta == Point::default() {
+            return None;
+        }
+        // Decay both measures with the same half-life (about 230 ms). Subtracting
+        // displacement keeps a long straight motion across several monitors from triggering.
+        if let Some(last) = self.last_motion.replace(now) {
+            let decay = (-3. * now.duration_since(last).as_secs_f64()).exp();
+            self.distance *= decay;
+            self.displacement = self.displacement.upscale(decay);
+        }
+        self.distance += delta.x.hypot(delta.y);
+        self.displacement += delta;
+        let shake = self.distance - self.displacement.x.hypot(self.displacement.y);
+        if shake < config.threshold.max(1.) {
+            return None;
+        }
+
+        let until = now + Duration::from_millis(config.hold_duration_ms.into());
+        let holding = self
+            .deadline
+            .replace(until)
+            .is_some_and(|deadline| deadline > now);
+        let mut zoom = config.zoom_factor;
+        if config.grow && holding {
+            if let Some(anim) = &self.animation {
+                zoom = (anim.to() + config.grow_speed).min(30.);
+            }
+        }
+        Some(zoom)
+    }
+
+    pub(crate) fn animate(
+        &mut self,
+        clock: &crate::animation::Clock,
+        config: niri_config::Animation,
+        zoom: f64,
+    ) {
+        let mut from = 1.;
+        let mut velocity = 0.;
+        if let Some(anim) = &self.animation {
+            if anim.to() == zoom {
+                return;
+            }
+            from = anim.value();
+            velocity = anim.current_velocity();
+        }
+        self.animation = Some(crate::animation::Animation::new(
+            clock.clone(),
+            from,
+            zoom,
+            velocity,
+            config,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod shake_tests {
+    use niri_config::ShakeToEnlarge;
+
+    use super::*;
+    use crate::animation::Clock;
+
+    #[test]
+    fn straight_or_slow_movement_does_not_enlarge() {
+        let mut shake = CursorShake::default();
+        let config = ShakeToEnlarge::default();
+        let now = Instant::now();
+        assert_eq!(shake.motion(now, (3000., 0.).into(), config), None);
+        assert_eq!(
+            shake.motion(now + Duration::from_secs(2), (-3000., 0.).into(), config),
+            None
+        );
+        assert_eq!(
+            shake.motion(
+                now + Duration::from_secs(2),
+                (3000., 0.).into(),
+                ShakeToEnlarge {
+                    off: true,
+                    ..config
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn shake_holds_grows_and_returns_to_normal() {
+        let mut clock = Clock::with_time(Duration::ZERO);
+        let now = Instant::now();
+        let mut shake = CursorShake::default();
+        let config = ShakeToEnlarge {
+            grow: true,
+            ..Default::default()
+        };
+        let anim = niri_config::Animations::default().cursor_enlarge.0;
+        assert_eq!(shake.motion(now, (1200., 0.).into(), config), None);
+        let zoom = shake.motion(now, (-1200., 0.).into(), config).unwrap();
+        assert_eq!(zoom, 5.);
+        shake.animate(&clock, anim, zoom);
+        clock.set_unadjusted(Duration::from_millis(1000));
+        assert_eq!(shake.animation.as_ref().unwrap().value(), zoom);
+        let later = now + Duration::from_millis(20);
+        assert_eq!(shake.motion(later, (100., 0.).into(), config), Some(5.01));
+        assert_eq!(shake.deadline, Some(later + Duration::from_millis(1500)));
+        shake.animate(&clock, anim, 1.);
+        clock.set_unadjusted(Duration::from_millis(2000));
+        assert_eq!(shake.animation.as_ref().unwrap().value(), 1.);
     }
 }

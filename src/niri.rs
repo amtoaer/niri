@@ -307,6 +307,8 @@ pub struct Niri {
     pub tablets: HashMap<input::Device, TabletData>,
     pub touch: HashSet<input::Device>,
 
+    cursor_shake: crate::cursor::CursorShake,
+
     /// Output capture sessions. Kept out of the protocol state because each one needs a damage
     /// tracker and is handled in the redraw loop.
     pub image_copy_sessions: Vec<ImageCopySession>,
@@ -386,6 +388,7 @@ pub struct Niri {
     pub key_repeat: KeyRepeat<State>,
     pub keyboard_focus: KeyboardFocus,
     pub layer_shell_on_demand_focus: Option<LayerSurface>,
+    pub grid_mouse_focus: GridMouseFocus,
     pub idle_inhibiting_surfaces: HashSet<WlSurface>,
     pub is_fdo_idle_inhibited: Arc<AtomicBool>,
     pub keyboard_shortcuts_inhibiting_surfaces: HashMap<WlSurface, KeyboardShortcutsInhibitor>,
@@ -605,6 +608,22 @@ pub enum KeyboardFocus {
     ExitConfirmDialog,
     Overview,
     Mru,
+}
+
+/// State of `grid-overview { focus-follows-mouse }`.
+///
+/// The pointer only takes the grid focus over once it moved far enough from where it was when the
+/// focus was last set some other way: when the grid opened, by keyboard navigation, or by a layout
+/// change. Then the focus follows every motion until it is set some other way again.
+#[derive(Debug, Default)]
+pub struct GridMouseFocus {
+    /// The grid session this state belongs to, from [`Layout::grid_overview_open_count`].
+    open_count: u64,
+    /// The grid focus as of the last pointer motion.
+    focus: Option<Window>,
+    /// Where the pointer was when the focus was last set some other way, while the pointer
+    /// hasn't moved far enough from there yet.
+    anchor: Option<Point<f64, Logical>>,
 }
 
 #[derive(Default, Clone, PartialEq)]
@@ -1205,7 +1224,11 @@ impl State {
     pub fn focus_window(&mut self, window: &Window) {
         let active_output = self.niri.layout.active_output().cloned();
 
-        self.niri.layout.activate_window(window);
+        // A window shown in the grid overview is focused like picking its cell there: the grid
+        // closes and the window is activated.
+        if !self.niri.layout.confirm_grid_selection_for_window(window) {
+            self.niri.layout.activate_window(window);
+        }
 
         let new_active = self.niri.layout.active_output().cloned();
         if new_active != active_output {
@@ -1222,6 +1245,27 @@ impl State {
 
     pub fn confirm_mru(&mut self) {
         if let Some(window) = self.niri.close_mru(MruCloseRequest::Confirm) {
+            if self.niri.layout.is_grid_overview_open() {
+                let active_output = self.niri.layout.active_output().cloned();
+                if self.niri.layout.confirm_grid_selection_for_window(&window) {
+                    let new_active = self.niri.layout.active_output().cloned();
+                    if new_active != active_output {
+                        if let Some(output) = new_active {
+                            if !self.maybe_warp_cursor_to_focus_centered() {
+                                self.move_cursor_to_output(&output);
+                            }
+                        }
+                    } else {
+                        self.maybe_warp_cursor_to_focus();
+                    }
+
+                    self.niri.queue_redraw_all();
+                    return;
+                }
+
+                self.niri.layout.dismiss_grid_overview();
+            }
+
             // focus_window() will warp the cursor to the window only when the keyboard focus is on
             // the layout. However, right now the keyboard focus is still on the MRU (that we had
             // just closed) since it's only updated at the end of the event loop cycle. Force-update
@@ -1979,6 +2023,7 @@ impl State {
             xwls_changed = true;
         }
 
+        let reset_shake = old_config.cursor.shake_to_enlarge != config.cursor.shake_to_enlarge;
         *old_config = config;
 
         if let Some(outputs) = preserved_output_config {
@@ -1987,6 +2032,14 @@ impl State {
 
         // Release the borrow.
         drop(old_config);
+
+        if reset_shake {
+            if let Some(token) = self.niri.cursor_shake.timer.take() {
+                self.niri.event_loop.remove(token);
+            }
+            self.niri.cursor_shake = Default::default();
+            self.niri.queue_redraw_all();
+        }
 
         // Now with a &mut self we can reload the xkb config.
         if reload_xkb {
@@ -2475,6 +2528,64 @@ impl State {
         });
     }
 
+    /// Minimizes a window, playing the window-close animation for the disappearing tile.
+    pub fn minimize_window(&mut self, window: &Window) {
+        if self.niri.layout.is_window_minimized(window) {
+            return;
+        }
+
+        let surface = window.toplevel().expect("no X11 support").wl_surface();
+        let Some((_, output)) = self.niri.layout.find_window_and_output(surface) else {
+            return;
+        };
+        let output = output.cloned();
+
+        // Play the window-close animation for the disappearing window; the layout handles the
+        // neighbors sliding in.
+        self.store_unmap_snapshot(window, output.as_ref());
+
+        let transaction = crate::utils::transaction::Transaction::new();
+        let blocker = transaction.blocker();
+        self.backend.with_primary_renderer(|renderer| {
+            self.niri
+                .layout
+                .start_close_animation_for_window(renderer, window, blocker);
+        });
+
+        let active_window = self.niri.layout.focus().map(|m| &m.window);
+        let was_active = active_window == Some(window);
+
+        self.niri.layout.set_window_minimized(window, true);
+
+        if !transaction.is_last() {
+            transaction.register_deadline_timer(&self.niri.event_loop);
+        }
+
+        if was_active {
+            self.maybe_warp_cursor_to_focus();
+        }
+
+        // FIXME: granular.
+        self.niri.queue_redraw_all();
+    }
+
+    /// Restores a minimized window, optionally focusing it.
+    pub fn unminimize_window(&mut self, window: &Window, activate: bool) {
+        if !self.niri.layout.is_window_minimized(window) {
+            return;
+        }
+
+        self.niri.layout.unminimize_window(window, activate);
+
+        if activate {
+            self.niri.layer_shell_on_demand_focus = None;
+            self.maybe_warp_cursor_to_focus();
+        }
+
+        // FIXME: granular.
+        self.niri.queue_redraw_all();
+    }
+
     #[cfg(not(feature = "xdp-gnome-screencast"))]
     pub fn set_dynamic_cast_target(&mut self, _target: CastTarget) {}
 
@@ -2726,7 +2837,11 @@ impl Niri {
         let compositor_state = CompositorState::new_v6::<State>(&display_handle);
         let xdg_shell_state = XdgShellState::new_with_capabilities::<State>(
             &display_handle,
-            [WmCapabilities::Fullscreen, WmCapabilities::Maximize],
+            [
+                WmCapabilities::Fullscreen,
+                WmCapabilities::Maximize,
+                WmCapabilities::Minimize,
+            ],
         );
         let xdg_decoration_state =
             XdgDecorationState::new_with_filter::<State, _>(&display_handle, |client| {
@@ -3058,6 +3173,8 @@ impl Niri {
             tablets: HashMap::new(),
             touch: HashSet::new(),
 
+            cursor_shake: Default::default(),
+
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -3119,6 +3236,7 @@ impl Niri {
             seat,
             keyboard_focus: KeyboardFocus::Layout { surface: None },
             layer_shell_on_demand_focus: None,
+            grid_mouse_focus: GridMouseFocus::default(),
             idle_inhibiting_surfaces: HashSet::new(),
             is_fdo_idle_inhibited: Arc::new(AtomicBool::new(false)),
             keyboard_shortcuts_inhibiting_surfaces: HashMap::new(),
@@ -4306,6 +4424,41 @@ impl Niri {
         state.lock_surface.as_ref().map(|s| s.wl_surface()).cloned()
     }
 
+    pub(crate) fn track_cursor_shake(&mut self, delta: Point<f64, Logical>) {
+        let Some(config) = self.config.borrow().cursor.shake_to_enlarge else {
+            return;
+        };
+        let Some(zoom) = self.cursor_shake.motion(Instant::now(), delta, config) else {
+            return;
+        };
+        let anim = self.config.borrow().animations.cursor_enlarge.0;
+        self.cursor_shake.animate(&self.clock, anim, zoom);
+        self.queue_redraw_all();
+
+        // Wake up when the hold ends instead of repainting every output while stationary.
+        if self.cursor_shake.timer.is_none() {
+            let timer = Timer::from_deadline(self.cursor_shake.deadline.unwrap());
+            let token = self
+                .event_loop
+                .insert_source(timer, |_, _, state| {
+                    let niri = &mut state.niri;
+                    let until = niri.cursor_shake.deadline.unwrap();
+                    if until > Instant::now() {
+                        // Further motion extended the hold.
+                        return TimeoutAction::ToInstant(until);
+                    }
+                    niri.cursor_shake.timer = None;
+                    niri.cursor_shake.deadline = None;
+                    let anim = niri.config.borrow().animations.cursor_enlarge.0;
+                    niri.cursor_shake.animate(&niri.clock, anim, 1.);
+                    niri.queue_redraw_all();
+                    TimeoutAction::Drop
+                })
+                .unwrap();
+            self.cursor_shake.timer = Some(token);
+        }
+    }
+
     /// Schedules an immediate redraw on all outputs if one is not already scheduled.
     pub fn queue_redraw_all(&mut self) {
         for state in self.output_state.values_mut() {
@@ -4355,6 +4508,31 @@ impl Niri {
         let render_cursor = self.cursor_manager.get_render_cursor(cursor_scale);
 
         let output_scale = Scale::from(output.current_scale().fractional_scale());
+
+        let mut push = |elem: PointerRenderElements<R>| {
+            if let Some(anim) = &self.cursor_shake.animation {
+                let zoom = anim.value().clamp(1., 30.);
+                if (zoom - 1.0).abs() > 0.001 {
+                    let pivot = pointer_pos.to_physical_precise_round(output_scale);
+                    match elem {
+                        PointerRenderElements::Wayland(e) => {
+                            push(PointerRenderElements::RescaledWayland(
+                                RescaleRenderElement::from_element(e, pivot, zoom),
+                            ));
+                            return;
+                        }
+                        PointerRenderElements::NamedPointer(e) => {
+                            push(PointerRenderElements::RescaledNamedPointer(
+                                RescaleRenderElement::from_element(e, pivot, zoom),
+                            ));
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            push(elem);
+        };
 
         match render_cursor {
             RenderCursor::Hidden => (),
@@ -5397,6 +5575,12 @@ impl Niri {
                 .cursor_manager
                 .is_current_cursor_animated(output.current_scale().integer_scale());
 
+            state.unfinished_animations_remain |= self
+                .cursor_shake
+                .animation
+                .as_ref()
+                .is_some_and(|anim| !anim.is_done());
+
             // Also check layer surfaces.
             if !state.unfinished_animations_remain {
                 state.unfinished_animations_remain |= layer_map_for_output(output)
@@ -6036,16 +6220,38 @@ impl Niri {
 
         let frame_callback_time = get_monotonic_time();
 
+        // While the grid overview is open, minimized windows show live previews in it, so they
+        // need frame callbacks despite not being part of any output's scanout.
+        let minimized_grid_previews = self.layout.is_grid_overview_open_on(output);
+
         for mapped in self.layout.windows_for_output_mut(output) {
             if mapped.is_window_cast_target() {
                 ignore_primary_output.set(true);
+                mapped.send_frame(output, frame_callback_time, None, should_send);
+                ignore_primary_output.set(false);
+                continue;
             } else if !monitors_active {
                 // Don't normally send frame callbacks to windows when monitors are powered off.
                 continue;
             }
 
-            mapped.send_frame(output, frame_callback_time, None, should_send);
+            // Fast-track callbacks also flow to minimized windows that haven't been suspended
+            // yet: their client may still be responding to the minimize configure (e.g. the
+            // default-size resize when expelling out of a multi-window column), and
+            // callback-paced clients like Chromium won't commit it on idle throttling alone.
+            // The commit suspends them (suspend_minimized_hidden), dropping them back to the
+            // regular throttling.
+            if mapped.is_minimized() && (minimized_grid_previews || !mapped.is_suspended()) {
+                mapped.send_frame(
+                    output,
+                    frame_callback_time,
+                    Some(Duration::from_nanos(1_000_000_000 / 30)),
+                    |_, _| None,
+                );
+                continue;
+            }
 
+            mapped.send_frame(output, frame_callback_time, None, should_send);
             ignore_primary_output.set(false);
         }
 
@@ -7811,6 +8017,60 @@ impl Niri {
         }
     }
 
+    /// Moves the grid focus to the cell under the pointer as the pointer moves.
+    ///
+    /// Call this before the pointer moves to `new_pos`, with `under` the contents there.
+    pub fn handle_grid_focus_follows_mouse(
+        &mut self,
+        new_pos: Point<f64, Logical>,
+        under: &PointContents,
+    ) {
+        let ffm = self.config.borrow().grid_overview.focus_follows_mouse;
+        let Some(ffm) = ffm.filter(|_| self.layout.is_grid_overview_open()) else {
+            self.grid_mouse_focus = GridMouseFocus::default();
+            return;
+        };
+
+        // Drags and the MRU switcher own the pointer.
+        let pointer = self.seat.get_pointer().unwrap();
+        if pointer.is_grabbed() || self.window_mru_ui.is_open() {
+            return;
+        }
+
+        let old_pos = pointer.current_location();
+        let open_count = self.layout.grid_overview_open_count();
+        let focus = self.layout.grid_focused_window_id();
+
+        let state = &mut self.grid_mouse_focus;
+        if state.open_count != open_count || state.focus != focus {
+            // A new grid, or the focus was set some other way since the last motion.
+            state.open_count = open_count;
+            state.focus = focus.clone();
+            state.anchor = Some(old_pos);
+        }
+
+        if let Some(anchor) = state.anchor {
+            let delta = new_pos - anchor;
+            if delta.x.hypot(delta.y) < ffm.min_distance() {
+                return;
+            }
+            state.anchor = None;
+        }
+
+        // Over a gap or over a window that isn't in the grid, the focus stays where it is.
+        let Some((window, _)) = &under.window else {
+            return;
+        };
+        if focus.as_ref() == Some(window) || !self.layout.window_is_in_open_grid_overview(window) {
+            return;
+        }
+
+        if self.layout.focus_grid_cell_for_window(window) {
+            self.grid_mouse_focus.focus = self.layout.grid_focused_window_id();
+            self.queue_redraw_all();
+        }
+    }
+
     pub fn handle_focus_follows_mouse(
         &mut self,
         prev_location: Point<f64, Logical>,
@@ -7839,7 +8099,12 @@ impl Niri {
         }
 
         if let Some(window) = &new_focus.window {
-            if !self.layout.is_overview_open() && current_focus.window.as_ref() != Some(window) {
+            // Like in the overview, hovering grid cells doesn't focus them: that would activate
+            // windows behind the grid without the grid focus following.
+            if !self.layout.is_overview_open()
+                && !self.layout.window_is_in_open_grid_overview(&window.0)
+                && current_focus.window.as_ref() != Some(window)
+            {
                 let (window, hit) = window;
 
                 // Don't trigger focus-follows-mouse over the tab indicator.
@@ -8169,6 +8434,8 @@ niri_render_elements! {
     PointerRenderElements<R> => {
         Wayland = WaylandSurfaceRenderElement<R>,
         NamedPointer = MemoryRenderBufferRenderElement<R>,
+        RescaledWayland = RescaleRenderElement<WaylandSurfaceRenderElement<R>>,
+        RescaledNamedPointer = RescaleRenderElement<MemoryRenderBufferRenderElement<R>>,
     }
 }
 

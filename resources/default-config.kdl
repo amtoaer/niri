@@ -427,6 +427,11 @@ binds {
     //     release { spawn "notify-send" "Disable push-to-talk!"; }
     // }
 
+    // Show windows in a grid. Choose a minimized window there to restore it.
+    Mod+G repeat=false { toggle-grid-overview; }
+    Mod+N repeat=false { minimize-window; }
+    Mod+Shift+N repeat=false { unminimize-window; }
+
     // Next, we've got our standard set of binds to close, focus, and move windows.
     Mod+Q repeat=false { close-window; }
     Alt+F4 repeat=false { close-window; }

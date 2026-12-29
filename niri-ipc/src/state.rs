@@ -241,6 +241,11 @@ impl EventStreamStatePart for WindowsState {
                     }
                 }
             }
+            Event::WindowMinimizedChanged { id, is_minimized } => {
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.is_minimized = is_minimized;
+                }
+            }
             Event::WindowLayoutsChanged { changes } => {
                 for (id, update) in changes {
                     let win = self.windows.get_mut(&id);

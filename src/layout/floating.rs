@@ -262,6 +262,10 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.tiles.iter().any(Tile::are_animations_ongoing) || !self.closing_windows.is_empty()
     }
 
+    pub fn closing_windows(&self) -> impl Iterator<Item = &ClosingWindow> {
+        self.closing_windows.iter()
+    }
+
     pub fn are_transitions_ongoing(&self) -> bool {
         self.tiles.iter().any(Tile::are_transitions_ongoing) || !self.closing_windows.is_empty()
     }
@@ -448,7 +452,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
 
         win.request_size_once(size, true);
 
-        if activate || self.tiles.is_empty() {
+        if activate || self.active_window_id.is_none() {
             self.active_window_id = Some(win.id().clone());
         }
 
@@ -524,8 +528,12 @@ impl<W: LayoutElement> FloatingSpace<W> {
         if self.tiles.is_empty() {
             self.active_window_id = None;
         } else if Some(tile.window().id()) == self.active_window_id.as_ref() {
-            // The active tile was removed, make the topmost tile active.
-            self.active_window_id = Some(self.tiles[0].window().id().clone());
+            // The active tile was removed, make the topmost visible tile active.
+            self.active_window_id = self
+                .tiles
+                .iter()
+                .find(|tile| !tile.window().is_minimized())
+                .map(|tile| tile.window().id().clone());
         }
 
         // Stop interactive resize.
@@ -567,6 +575,25 @@ impl<W: LayoutElement> FloatingSpace<W> {
         };
 
         let tile_size = tile.tile_size();
+
+        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+    }
+
+    pub fn start_close_animation_for_window_at(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        id: &W::Id,
+        tile_size: Size<f64, Logical>,
+        tile_pos: Point<f64, Logical>,
+        blocker: TransactionBlocker,
+    ) {
+        let Some(snapshot) = self
+            .tiles_with_render_positions_mut(false)
+            .find(|(tile, _)| tile.window().id() == id)
+            .and_then(|(tile, _)| tile.take_unmap_snapshot())
+        else {
+            return;
+        };
 
         self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
     }
@@ -856,7 +883,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         let center = self.data[active_idx].center();
 
         let result = zip(&self.tiles, &self.data)
-            .filter(|(tile, _)| tile.window().id() != active_id)
+            .filter(|(tile, _)| tile.window().id() != active_id && !tile.window().is_minimized())
             .map(|(tile, data)| (tile, distance(center, data.center())))
             .filter(|(_, dist)| *dist > 0.)
             .min_by(|(_, dist_a), (_, dist_b)| f64::total_cmp(dist_a, dist_b));
@@ -888,6 +915,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
     pub fn focus_leftmost(&mut self) {
         let result = self
             .tiles_with_offsets()
+            .filter(|(tile, _)| !tile.window().is_minimized())
             .min_by(|(_, pos_a), (_, pos_b)| f64::total_cmp(&pos_a.x, &pos_b.x));
         if let Some((tile, _)) = result {
             let id = tile.window().id().clone();
@@ -898,6 +926,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
     pub fn focus_rightmost(&mut self) {
         let result = self
             .tiles_with_offsets()
+            .filter(|(tile, _)| !tile.window().is_minimized())
             .max_by(|(_, pos_a), (_, pos_b)| f64::total_cmp(&pos_a.x, &pos_b.x));
         if let Some((tile, _)) = result {
             let id = tile.window().id().clone();
@@ -908,6 +937,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
     pub fn focus_topmost(&mut self) {
         let result = self
             .tiles_with_offsets()
+            .filter(|(tile, _)| !tile.window().is_minimized())
             .min_by(|(_, pos_a), (_, pos_b)| f64::total_cmp(&pos_a.y, &pos_b.y));
         if let Some((tile, _)) = result {
             let id = tile.window().id().clone();
@@ -918,6 +948,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
     pub fn focus_bottommost(&mut self) {
         let result = self
             .tiles_with_offsets()
+            .filter(|(tile, _)| !tile.window().is_minimized())
             .max_by(|(_, pos_a), (_, pos_b)| f64::total_cmp(&pos_a.y, &pos_b.y));
         if let Some((tile, _)) = result {
             let id = tile.window().id().clone();
@@ -1074,23 +1105,15 @@ impl<W: LayoutElement> FloatingSpace<W> {
         layer: RenderLayer,
         push: &mut dyn FnMut(FloatingSpaceRenderElement<R>),
     ) {
-        let scale = Scale::from(self.scale);
-
-        // Draw the closing windows on top of the other windows.
-        //
-        // FIXME: I guess this should rather preserve the stacking order when the window is closed.
         if layer.is_normal() {
-            for closing in self.closing_windows.iter().rev() {
-                if let Some(elem) = closing.render(ctx.as_gles(), view_rect, scale) {
-                    push(elem.into());
-                }
-            }
+            self.render_closing_windows(ctx.r(), view_rect, push);
         }
-
         let active = self.active_window_id.clone();
         for (tile, tile_pos) in self.tiles_with_render_positions() {
-            // Skip tiles belonging to a different render layer.
-            if layer.is_normal() == tile.is_moving_between_workspaces() {
+            // Skip tiles belonging to a different render layer, and minimized tiles.
+            if layer.is_normal() == tile.is_moving_between_workspaces()
+                || tile.window().is_minimized()
+            {
                 continue;
             }
 
@@ -1102,6 +1125,62 @@ impl<W: LayoutElement> FloatingSpace<W> {
                 push(elem.into())
             });
         }
+    }
+
+    /// Renders the closing windows, which go on top of the other windows.
+    ///
+    /// FIXME: I guess this should rather preserve the stacking order when the window is closed.
+    pub fn render_closing_windows<R: NiriRenderer>(
+        &self,
+        mut ctx: RenderCtx<R>,
+        view_rect: Rectangle<f64, Logical>,
+        push: &mut dyn FnMut(FloatingSpaceRenderElement<R>),
+    ) {
+        let scale = Scale::from(self.scale);
+        for closing in self.closing_windows.iter().rev() {
+            if let Some(elem) = closing.render(ctx.as_gles(), view_rect, scale) {
+                push(elem.into());
+            }
+        }
+    }
+
+    /// Minimizes or restores a floating window in place.
+    ///
+    /// The tile keeps its position and stacking slot; the window itself is never resized.
+    pub fn set_window_minimized(&mut self, window: &W::Id, minimize: bool) -> bool {
+        let Some(idx) = self
+            .tiles
+            .iter()
+            .position(|tile| tile.window().id() == window)
+        else {
+            return false;
+        };
+        if self.tiles[idx].window().is_minimized() == minimize {
+            return false;
+        }
+
+        let tile = &mut self.tiles[idx];
+        tile.window_mut().set_minimized(minimize);
+        if minimize {
+            tile.minimized_at = Some(super::tile::next_minimize_seq());
+
+            // Keep the active window on a visible window (topmost first).
+            if self.active_window_id.as_ref() == Some(window) {
+                self.active_window_id = self
+                    .tiles
+                    .iter()
+                    .find(|tile| !tile.window().is_minimized())
+                    .map(|tile| tile.window().id().clone());
+            }
+        } else {
+            tile.minimized_at = None;
+
+            if self.active_window_id.is_none() {
+                self.active_window_id = Some(window.clone());
+            }
+        }
+
+        true
     }
 
     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
@@ -1394,8 +1473,16 @@ impl<W: LayoutElement> FloatingSpace<W> {
         if let Some(id) = &self.active_window_id {
             assert!(!self.tiles.is_empty());
             assert!(self.contains(id), "active window must be present in tiles");
+            let active = self.tiles.iter().find(|t| t.window().id() == id).unwrap();
+            assert!(
+                !active.window().is_minimized(),
+                "the active floating window must not be minimized"
+            );
         } else {
-            assert!(self.tiles.is_empty());
+            assert!(
+                self.tiles.iter().all(|t| t.window().is_minimized()),
+                "with no active window, all floating tiles must be minimized"
+            );
         }
 
         if let Some(resize) = &self.interactive_resize {

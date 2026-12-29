@@ -94,6 +94,12 @@ pub struct Mapped {
     /// Whether this has an urgent indicator.
     is_urgent: bool,
 
+    /// Whether this window is minimized.
+    is_minimized: bool,
+
+    /// Whether we're currently sending the suspended state to this window.
+    is_suspended: bool,
+
     /// Whether this window has the keyboard focus.
     is_focused: bool,
 
@@ -310,6 +316,8 @@ impl Mapped {
             needs_frame_callback: false,
             offscreen_data: RefCell::new(None),
             is_urgent: false,
+            is_minimized: false,
+            is_suspended: false,
             is_focused: false,
             is_active_in_column: true,
             is_floating: false,
@@ -628,6 +636,14 @@ impl Mapped {
         self.is_urgent
     }
 
+    pub fn is_minimized(&self) -> bool {
+        self.is_minimized
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.is_suspended
+    }
+
     /// Returns the physical bbox needed to fit a screenshot of this window.
     pub fn capture_bbox(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
         self.window.bbox_with_popups().to_physical_precise_up(scale)
@@ -645,6 +661,11 @@ impl Mapped {
             }
             Suspend::Suspended => (),
         };
+
+        // A minimized window that set_suspended() suspended stays suspended.
+        if self.is_suspended {
+            return false;
+        }
 
         let toplevel = self.toplevel();
         if toplevel.xdg_toplevel().version() < SUSPENDED_STATE_SINCE {
@@ -1087,6 +1108,36 @@ impl LayoutElement for Mapped {
 
     fn is_urgent(&self) -> bool {
         self.is_urgent
+    }
+
+    fn is_minimized(&self) -> bool {
+        self.is_minimized
+    }
+
+    fn set_minimized(&mut self, minimized: bool) {
+        let changed = self.is_minimized != minimized;
+        self.is_minimized = minimized;
+        self.need_to_recompute_rules |= changed;
+    }
+
+    fn set_suspended(&mut self, suspended: bool) {
+        if self.is_suspended == suspended {
+            return;
+        }
+        self.is_suspended = suspended;
+
+        // Leave the window suspended if it's also suspended for being invisible.
+        if !suspended && matches!(self.suspend, Suspend::Suspended) {
+            return;
+        }
+
+        self.toplevel().with_pending_state(|state| {
+            if suspended {
+                state.states.set(xdg_toplevel::State::Suspended)
+            } else {
+                state.states.unset(xdg_toplevel::State::Suspended)
+            }
+        });
     }
 
     fn set_activated(&mut self, active: bool) {

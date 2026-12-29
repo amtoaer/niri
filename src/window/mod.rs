@@ -70,6 +70,9 @@ pub struct ResolvedWindowRules {
     /// Whether the window should open floating.
     pub open_floating: Option<bool>,
 
+    /// Whether the window should open minimized.
+    pub open_minimized: Option<bool>,
+
     /// Whether the window should open focused.
     pub open_focused: Option<bool>,
 
@@ -128,6 +131,9 @@ pub struct ResolvedWindowRules {
 
     /// Override whether to set the Tiled xdg-toplevel state on the window.
     pub tiled_state: Option<bool>,
+
+    /// Whether to keep floating windows out of the grid overview.
+    pub ignore_grid_overview: Option<bool>,
 
     /// Keep sending frame callbacks at this FPS even when this window is invisible.
     pub offscreen_fps: f64,
@@ -265,6 +271,10 @@ impl ResolvedWindowRules {
                     resolved.open_floating = Some(x);
                 }
 
+                if let Some(x) = rule.open_minimized {
+                    resolved.open_minimized = Some(x);
+                }
+
                 if let Some(x) = rule.open_focused {
                     resolved.open_focused = Some(x);
                 }
@@ -324,6 +334,9 @@ impl ResolvedWindowRules {
                 }
                 if let Some(x) = rule.tiled_state {
                     resolved.tiled_state = Some(x);
+                }
+                if let Some(x) = rule.ignore_grid_overview {
+                    resolved.ignore_grid_overview = Some(x);
                 }
                 if let Some(x) = rule.offscreen_fps {
                     resolved.offscreen_fps = x.0;

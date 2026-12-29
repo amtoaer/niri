@@ -297,6 +297,15 @@ pub enum Action {
     ToggleWindowedFullscreen,
     #[knuffel(skip)]
     ToggleWindowedFullscreenById(u64),
+    MinimizeWindow,
+    #[knuffel(skip)]
+    MinimizeWindowById(u64),
+    UnminimizeWindow,
+    #[knuffel(skip)]
+    UnminimizeWindowById(u64),
+    ToggleWindowMinimized,
+    #[knuffel(skip)]
+    ToggleWindowMinimizedById(u64),
     SetWindowFullscreen,
     #[knuffel(skip)]
     SetWindowFullscreenById(u64),
@@ -548,6 +557,9 @@ pub enum Action {
     #[knuffel(skip)]
     StopCast(u64),
     ToggleOverview,
+    ToggleGridOverview,
+    OpenGridOverview,
+    CloseGridOverview,
     OpenOverview,
     CloseOverview,
     #[knuffel(skip)]
@@ -647,6 +659,14 @@ impl From<niri_ipc::Action> for Action {
             }
             niri_ipc::Action::ToggleWindowedFullscreen { id: Some(id) } => {
                 Self::ToggleWindowedFullscreenById(id)
+            }
+            niri_ipc::Action::MinimizeWindow { id: None } => Self::MinimizeWindow,
+            niri_ipc::Action::MinimizeWindow { id: Some(id) } => Self::MinimizeWindowById(id),
+            niri_ipc::Action::UnminimizeWindow { id: None } => Self::UnminimizeWindow,
+            niri_ipc::Action::UnminimizeWindow { id: Some(id) } => Self::UnminimizeWindowById(id),
+            niri_ipc::Action::ToggleWindowMinimized { id: None } => Self::ToggleWindowMinimized,
+            niri_ipc::Action::ToggleWindowMinimized { id: Some(id) } => {
+                Self::ToggleWindowMinimizedById(id)
             }
             niri_ipc::Action::SetWindowFullscreen { id: None } => Self::SetWindowFullscreen,
             niri_ipc::Action::SetWindowFullscreen { id: Some(id) } => {
@@ -966,6 +986,9 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::ClearDynamicCastTarget {} => Self::ClearDynamicCastTarget,
             niri_ipc::Action::StopCast { session_id } => Self::StopCast(session_id),
             niri_ipc::Action::ToggleOverview {} => Self::ToggleOverview,
+            niri_ipc::Action::ToggleGridOverview {} => Self::ToggleGridOverview,
+            niri_ipc::Action::OpenGridOverview {} => Self::OpenGridOverview,
+            niri_ipc::Action::CloseGridOverview {} => Self::CloseGridOverview,
             niri_ipc::Action::OpenOverview {} => Self::OpenOverview,
             niri_ipc::Action::CloseOverview {} => Self::CloseOverview,
             niri_ipc::Action::ToggleWindowUrgent { id } => Self::ToggleWindowUrgent(id),

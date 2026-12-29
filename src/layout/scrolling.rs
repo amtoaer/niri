@@ -11,6 +11,7 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size};
 
 use super::closing_window::{ClosingWindow, ClosingWindowRenderElement};
+use super::grid_overview::GridItem;
 use super::monitor::InsertPosition;
 use super::tab_indicator::{TabIndicator, TabIndicatorRenderElement, TabInfo};
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
@@ -101,6 +102,19 @@ niri_render_elements! {
         ClosingWindow = ClosingWindowRenderElement,
         TabIndicator = TabIndicatorRenderElement,
     }
+}
+
+pub struct GridPreviewTile<'a, W: LayoutElement> {
+    pub tile: &'a Tile<W>,
+    pub pos: Point<f64, Logical>,
+    pub tile_idx: usize,
+}
+
+pub struct GridPreview<'a, W: LayoutElement> {
+    pub normal_pos: Point<f64, Logical>,
+    pub tiles: Vec<GridPreviewTile<'a, W>>,
+    pub tab_indicator: Option<&'a TabIndicator>,
+    pub tab_indicator_pos: Option<Point<f64, Logical>>,
 }
 
 /// Extra per-column data.
@@ -302,6 +316,20 @@ pub enum ScrollDirection {
     Right,
 }
 
+/// Which columns a move operation may land on.
+///
+/// Minimized windows stay in the strip as zero-width placeholder columns. They are invisible in
+/// the normal strip, so moves jump over them ([`MoveTargets::Interactive`]). The grid overview
+/// gives every column its own cell, so there a move has to step over them one cell at a time
+/// ([`MoveTargets::AllColumns`]), otherwise a window would visibly skip a grid cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveTargets {
+    /// Only interactive (non-placeholder) columns.
+    Interactive,
+    /// Every column, placeholders included.
+    AllColumns,
+}
+
 #[derive(Debug)]
 struct MoveAnimation {
     anim: Animation,
@@ -414,6 +442,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         });
     }
 
+    pub fn closing_windows(&self) -> impl Iterator<Item = &ClosingWindow> {
+        self.closing_windows.iter()
+    }
+
     pub fn are_animations_ongoing(&self) -> bool {
         self.view_offset.is_animation_ongoing()
             || self.columns.iter().any(Column::are_animations_ongoing)
@@ -452,6 +484,219 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.columns.iter_mut().flat_map(|col| col.tiles.iter_mut())
     }
 
+    pub fn grid_overview_items(&self) -> Vec<(GridItem<W>, Size<f64, Logical>)> {
+        let mut items = Vec::new();
+
+        for (col_idx, col) in self.columns.iter().enumerate() {
+            if col.display_mode == ColumnDisplay::Tabbed {
+                for (tile_idx, tile) in col.tiles.iter().enumerate() {
+                    items.push((
+                        GridItem::Tab {
+                            col_idx,
+                            tile_idx,
+                            window_id: tile.window().id().clone(),
+                        },
+                        tile.tile_expected_or_current_size(),
+                    ));
+                }
+            } else {
+                let tile = &col.tiles[col.active_tile_idx];
+                items.push((
+                    GridItem::Column {
+                        col_idx,
+                        window_id: tile.window().id().clone(),
+                    },
+                    col.grid_preview_target_size(),
+                ));
+            }
+        }
+
+        items
+    }
+
+    pub fn grid_item_for_window(&self, window: &W::Id) -> Option<GridItem<W>> {
+        self.columns.iter().enumerate().find_map(|(col_idx, col)| {
+            let tile_idx = col.position(window)?;
+
+            if col.display_mode == ColumnDisplay::Tabbed {
+                Some(GridItem::Tab {
+                    col_idx,
+                    tile_idx,
+                    window_id: window.clone(),
+                })
+            } else {
+                Some(GridItem::Column {
+                    col_idx,
+                    window_id: window.clone(),
+                })
+            }
+        })
+    }
+
+    pub fn grid_preview(&self, item: &GridItem<W>) -> Option<GridPreview<'_, W>> {
+        self.grid_preview_at_view_pos(item, self.view_pos(), false)
+    }
+
+    pub fn grid_preview_with_stable_origin(
+        &self,
+        item: &GridItem<W>,
+    ) -> Option<GridPreview<'_, W>> {
+        self.grid_preview_at_view_pos(item, self.view_pos(), true)
+    }
+
+    pub fn grid_preview_at_target(&self, item: &GridItem<W>) -> Option<GridPreview<'_, W>> {
+        self.grid_preview_at_view_pos(item, self.target_view_pos(), false)
+    }
+
+    fn grid_preview_at_view_pos(
+        &self,
+        item: &GridItem<W>,
+        view_pos: f64,
+        stable_origin: bool,
+    ) -> Option<GridPreview<'_, W>> {
+        let (col_idx, tab_window) = match item {
+            GridItem::Column { col_idx, .. } => (*col_idx, None),
+            GridItem::Tab {
+                col_idx, window_id, ..
+            } => (*col_idx, Some(window_id)),
+            GridItem::Floating { .. } => return None,
+        };
+
+        let col = self.columns.get(col_idx)?;
+        let scale = self.scale;
+        let view_off = Point::from((-view_pos, 0.));
+        let col_off = Point::from((self.column_x(col_idx), 0.));
+        // With a stable origin, exclude the column-level render offset: it represents
+        // horizontal view-space movement (column reorders, width changes of neighbors), which
+        // is meaningless within a grid entry and would make the entry's windows visibly slide
+        // sideways whenever some other column resizes. The non-stable variant keeps it, since
+        // it must match the real render positions.
+        let col_render_off = if stable_origin {
+            Point::from((0., 0.))
+        } else {
+            col.render_offset()
+        };
+        let col_pos = view_off + col_off + col_render_off;
+        let col_pos = col_pos.to_physical_precise_round(scale).to_logical(scale);
+
+        let mut tiles = Vec::new();
+        let mut min_x = f64::MAX;
+        let mut min_y = f64::MAX;
+
+        if let Some(window) = tab_window {
+            for (tile_idx, (tile, tile_off)) in col.tiles().enumerate() {
+                if tile.window().id() == window {
+                    let base_pos = view_off + col_off + tile_off;
+                    let pos = base_pos + col_render_off + tile.render_offset();
+                    let pos = pos.to_physical_precise_round(scale).to_logical(scale);
+                    let origin_pos = if stable_origin {
+                        base_pos.to_physical_precise_round(scale).to_logical(scale)
+                    } else {
+                        pos
+                    };
+
+                    min_x = min_x.min(origin_pos.x);
+                    min_y = min_y.min(origin_pos.y);
+                    tiles.push((tile, pos, tile_idx));
+                    break;
+                }
+            }
+        } else {
+            for (tile_idx, (tile, tile_off)) in col.tiles().enumerate() {
+                let base_pos = view_off + col_off + tile_off;
+                let pos = base_pos + col_render_off + tile.render_offset();
+                let pos = pos.to_physical_precise_round(scale).to_logical(scale);
+                let origin_pos = if stable_origin {
+                    base_pos.to_physical_precise_round(scale).to_logical(scale)
+                } else {
+                    pos
+                };
+
+                min_x = min_x.min(origin_pos.x);
+                min_y = min_y.min(origin_pos.y);
+                tiles.push((tile, pos, tile_idx));
+            }
+        }
+
+        if tiles.is_empty() {
+            return None;
+        }
+
+        let normal_pos = Point::from((min_x, min_y));
+        let tiles = tiles
+            .into_iter()
+            .map(|(tile, pos, tile_idx)| GridPreviewTile {
+                tile,
+                pos: pos - normal_pos,
+                tile_idx,
+            })
+            .collect();
+
+        let tab_indicator = matches!(item, GridItem::Tab { .. })
+            .then_some(&col.tab_indicator)
+            .filter(|_| col.display_mode == ColumnDisplay::Tabbed && col.sizing_mode().is_normal());
+        let tab_indicator_pos = tab_indicator.map(|_| col_pos - normal_pos);
+
+        Some(GridPreview {
+            normal_pos,
+            tiles,
+            tab_indicator,
+            tab_indicator_pos,
+        })
+    }
+
+    pub fn grid_item_visible_when_closing(&self, item: &GridItem<W>) -> bool {
+        // Minimized windows disappear with the grid instead of flying back into the strip.
+        match item {
+            GridItem::Column { col_idx, .. } => self
+                .columns
+                .get(*col_idx)
+                .is_none_or(|col| col.has_visible_tiles()),
+            GridItem::Tab {
+                col_idx, tile_idx, ..
+            } => self
+                .columns
+                .get(*col_idx)
+                .and_then(|col| col.tiles.get(*tile_idx))
+                .is_none_or(|tile| !tile.window().is_minimized()),
+            GridItem::Floating { .. } => true,
+        }
+    }
+
+    pub fn update_grid_item_render_elements(
+        &mut self,
+        item: &GridItem<W>,
+        focused_window: Option<&W::Id>,
+        view_rect: Rectangle<f64, Logical>,
+    ) {
+        match item {
+            GridItem::Column { col_idx, .. } => {
+                let Some(col) = self.columns.get_mut(*col_idx) else {
+                    return;
+                };
+
+                for tile in &mut col.tiles {
+                    let is_active = focused_window == Some(tile.window().id());
+                    tile.update_render_elements(is_active, view_rect);
+                }
+            }
+            GridItem::Tab { window_id, .. } => {
+                let Some(tile) = self
+                    .columns
+                    .iter_mut()
+                    .flat_map(|col| col.tiles.iter_mut())
+                    .find(|tile| tile.window().id() == window_id)
+                else {
+                    return;
+                };
+
+                let is_active = focused_window == Some(tile.window().id());
+                tile.update_render_elements(is_active, view_rect);
+            }
+            GridItem::Floating { .. } => (),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.columns.is_empty()
     }
@@ -462,7 +707,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         }
 
         let col = &self.columns[self.active_column_idx];
-        Some(col.tiles[col.active_tile_idx].window())
+        let win = col.tiles[col.active_tile_idx].window();
+        // With every window minimized there is no active window.
+        if win.is_minimized() {
+            return None;
+        }
+        Some(win)
     }
 
     pub fn active_window_mut(&mut self) -> Option<&mut W> {
@@ -488,8 +738,9 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return false;
         }
 
+        // With every window minimized, the active column is a placeholder.
         let col = &self.columns[self.active_column_idx];
-        col.pending_sizing_mode().is_fullscreen()
+        col.has_visible_tiles() && col.pending_sizing_mode().is_fullscreen()
     }
 
     pub fn new_window_toplevel_bounds(&self, rules: &ResolvedWindowRules) -> Size<i32, Logical> {
@@ -574,7 +825,13 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
     pub fn is_centering_focused_column(&self) -> bool {
         self.options.layout.center_focused_column == CenterFocusedColumn::Always
-            || (self.options.layout.always_center_single_column && self.columns.len() <= 1)
+            || (self.options.layout.always_center_single_column
+                && self
+                    .columns
+                    .iter()
+                    .filter(|col| col.has_visible_tiles())
+                    .count()
+                    <= 1)
     }
 
     fn compute_new_view_offset_fit(
@@ -652,6 +909,28 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         )
     }
 
+    fn compute_new_view_offset_for_rightmost_column(&self, idx: usize) -> f64 {
+        let area = self.working_area;
+        let gaps = self.options.layout.gaps;
+        let width = self.data[idx].width;
+
+        if self.options.layout.center_focused_column == CenterFocusedColumn::OnOverflow
+            && self
+                .prev_interactive_column(idx)
+                .is_some_and(|prev| self.data[prev].width + 3. * gaps + width > area.size.w)
+        {
+            return self.compute_new_view_offset_for_column_centered(None, idx);
+        }
+
+        let padding = |width: f64| ((area.size.w - width) / 2.).clamp(0., gaps);
+        let leftmost_view_pos = -padding(self.data[0].width) - area.loc.x;
+        let rightmost_view_pos =
+            self.column_x(idx) + width + padding(width) - area.size.w - area.loc.x;
+        let view_pos = leftmost_view_pos.max(rightmost_view_pos);
+
+        view_pos - self.column_x(idx)
+    }
+
     fn compute_new_view_offset_for_column(
         &self,
         target_x: Option<f64>,
@@ -676,12 +955,14 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                     return self.compute_new_view_offset_for_column_fit(target_x, idx);
                 }
 
-                // Always take the left or right neighbor of the target as the source.
+                // Always take the left or right neighbor of the target as the source, looking past
+                // the placeholder columns of minimized windows.
                 let source_idx = if prev_idx > idx {
-                    min(idx + 1, self.columns.len() - 1)
+                    self.next_interactive_column(idx)
                 } else {
-                    idx.saturating_sub(1)
+                    self.prev_interactive_column(idx)
                 };
+                let source_idx = source_idx.unwrap_or(idx);
 
                 let source_col_x = self.column_x(source_idx);
                 let source_col_width = self.columns[source_idx].width();
@@ -816,12 +1097,17 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return;
         }
 
-        self.animate_view_offset_to_column_with_config(
-            None,
-            idx,
-            Some(self.active_column_idx),
-            config,
-        );
+        self.activate_column_from(Some(self.active_column_idx), idx, config);
+    }
+
+    /// Activates the column at `idx`, with the focus coming from `prev_idx` if that's still shown.
+    fn activate_column_from(
+        &mut self,
+        prev_idx: Option<usize>,
+        idx: usize,
+        config: niri_config::Animation,
+    ) {
+        self.animate_view_offset_to_column_with_config(None, idx, prev_idx, config);
 
         if self.active_column_idx != idx {
             self.active_column_idx = idx;
@@ -1004,6 +1290,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         anim_config: Option<niri_config::Animation>,
     ) {
         let was_empty = self.columns.is_empty();
+        let nothing_shown = !self.columns.iter().any(|col| col.has_visible_tiles());
 
         let idx = idx.unwrap_or_else(|| {
             if was_empty {
@@ -1012,6 +1299,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 self.active_column_idx + 1
             }
         });
+        // Callers may compute the index from stale state (e.g. grid overview entries).
+        let idx = idx.min(self.columns.len());
 
         column.update_config(
             self.view_size,
@@ -1040,14 +1329,6 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             }
         }
 
-        // If this is the first window on an empty workspace, remove the effect of whatever
-        // view_offset was left over and skip the animation.
-        if was_empty {
-            self.view_offset = ViewOffset::Static(0.);
-            self.view_offset =
-                ViewOffset::Static(self.compute_new_view_offset_for_column(None, idx, None));
-        }
-
         if activate {
             let prev_offset = (!was_empty && idx == self.active_column_idx + 1)
                 .then(|| self.view_offset.stationary());
@@ -1056,6 +1337,17 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 anim_config.unwrap_or(self.options.animations.horizontal_view_movement.0);
             self.activate_column_with_anim_config(idx, anim_config);
             self.activate_prev_column_on_removal = prev_offset;
+        }
+
+        // Adding an interactive column may make a previously-allowed placeholder activation
+        // invalid (e.g. the first visible window appearing next to minimized-only columns).
+        self.ensure_active_column_interactive();
+
+        // For the first window shown on a workspace, remove the effect of whatever view position
+        // was left over and skip the animation.
+        if nothing_shown && self.columns[idx].has_visible_tiles() {
+            self.view_offset =
+                ViewOffset::Static(self.compute_new_view_offset_for_column(Some(0.), idx, None));
         }
     }
 
@@ -1081,6 +1373,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         // If this is the only tile in the column, remove the whole column.
         if self.columns[column_idx].tiles.len() == 1 {
             let mut column = self.remove_column_by_idx(column_idx, anim_config);
+            // Removing a column can leave activation on a placeholder column.
+            self.ensure_active_column_interactive();
             return RemovedTile {
                 tile: column.tiles.remove(tile_idx),
                 width: column.width,
@@ -1145,13 +1439,23 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             // A tile above was removed; preserve the current position.
             column.active_tile_idx -= 1;
         } else if tile_idx == column.active_tile_idx {
-            // The active tile was removed, so the active tile index shifted to the next tile.
-            if tile_idx == column.tiles.len() {
-                // The bottom tile was removed and it was active, update active idx to remain valid.
-                column.activate_idx(tile_idx - 1);
+            // The active tile was removed; activate the nearest visible tile.
+            let next =
+                (tile_idx..column.tiles.len()).find(|&i| !column.tiles[i].window().is_minimized());
+            let prev = (0..tile_idx.min(column.tiles.len()))
+                .rev()
+                .find(|&i| !column.tiles[i].window().is_minimized());
+            if let Some(idx) = next.or(prev) {
+                if idx == tile_idx {
+                    // The next tile inherited the index; ensure it animates to opaque.
+                    column.active_tile_idx = idx;
+                    column.tiles[idx].ensure_alpha_animates_to_1();
+                } else {
+                    column.activate_idx(idx);
+                }
             } else {
-                // Ensure the newly active tile animates to opaque.
-                column.tiles[tile_idx].ensure_alpha_animates_to_1();
+                // Only minimized tiles remain; keep the index valid.
+                column.active_tile_idx = column.active_tile_idx.min(column.tiles.len() - 1);
             }
         }
 
@@ -1170,6 +1474,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             }
         }
 
+        self.ensure_active_column_interactive();
+
         tile
     }
 
@@ -1186,7 +1492,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return None;
         }
 
-        Some(self.remove_column_by_idx(self.active_column_idx, None))
+        let column = self.remove_column_by_idx(self.active_column_idx, None);
+        // Removing a column can leave activation on a placeholder column.
+        self.ensure_active_column_interactive();
+        Some(column)
     }
 
     pub fn remove_column_by_idx(
@@ -1194,6 +1503,9 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         column_idx: usize,
         anim_config: Option<niri_config::Animation>,
     ) -> Column<W> {
+        // Which column to go to depends on the ones that are shown. Placeholder columns of
+        // minimized windows may be anywhere in between or behind them.
+        let prev_idx = self.prev_interactive_column(column_idx);
         // Animate movement of the other columns.
         let movement_config = anim_config.unwrap_or(self.options.animations.window_movement.0);
         let offset = self.column_x(column_idx + 1) - self.column_x(column_idx);
@@ -1227,8 +1539,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             self.activate_prev_column_on_removal = None;
         }
 
+        let mut prev_offset = None;
         if column_idx == self.active_column_idx {
             self.view_offset_to_restore = None;
+            prev_offset = self.activate_prev_column_on_removal.take();
         }
 
         if self.columns.is_empty() {
@@ -1242,34 +1556,22 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             // FIXME: preserve activate_prev_column_on_removal.
             self.active_column_idx -= 1;
             self.activate_prev_column_on_removal = None;
-        } else if column_idx == self.active_column_idx
-            && self.activate_prev_column_on_removal.is_some()
-        {
+        } else if let Some((prev_idx, prev_offset)) = prev_idx.zip(prev_offset) {
             // The active column was removed, and we needed to activate the previous column.
-            if 0 < column_idx {
-                let prev_offset = self.activate_prev_column_on_removal.unwrap();
+            self.activate_column_with_anim_config(prev_idx, view_config);
 
-                self.activate_column_with_anim_config(self.active_column_idx - 1, view_config);
-
-                // Restore the view offset but make sure to scroll the view in case the
-                // previous window had resized.
-                self.animate_view_offset_with_config(
-                    self.active_column_idx,
-                    prev_offset,
-                    view_config,
-                );
-                self.animate_view_offset_to_column_with_config(
-                    None,
-                    self.active_column_idx,
-                    None,
-                    view_config,
-                );
-            }
-        } else {
-            self.activate_column_with_anim_config(
-                min(self.active_column_idx, self.columns.len() - 1),
+            // Restore the view offset but make sure to scroll the view in case the
+            // previous window had resized.
+            self.animate_view_offset_with_config(self.active_column_idx, prev_offset, view_config);
+            self.animate_view_offset_to_column_with_config(
+                None,
+                self.active_column_idx,
+                None,
                 view_config,
             );
+        } else {
+            let target_idx = min(self.active_column_idx, self.columns.len() - 1);
+            self.activate_column_with_anim_config(target_idx, view_config);
         }
 
         column
@@ -1425,7 +1727,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                     self.options.animations.horizontal_view_movement.0
                 };
 
-                // Restore the view offset upon unfullscreening if needed.
+                // Restore the view offset upon unfullscreening or untoggling full width if needed.
                 if let Some(prev_offset) = unfullscreen_offset {
                     self.animate_view_offset_with_config(col_idx, prev_offset, config);
                 }
@@ -1473,6 +1775,67 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.activate_column(column_idx);
 
         true
+    }
+
+    pub fn activate_window_from_grid(
+        &mut self,
+        window: &W::Id,
+        previous_window: Option<&W::Id>,
+        previous_view_pos: Option<f64>,
+    ) -> bool {
+        let column_idx = self.columns.iter().position(|col| col.contains(window));
+        let Some(column_idx) = column_idx else {
+            return false;
+        };
+        let previous_idx = previous_window
+            .and_then(|window| self.columns.iter().position(|col| col.contains(window)));
+        let previous_window_left_workspace = previous_window.is_some() && previous_idx.is_none();
+        let (previous_idx, previous_view_pos) = if previous_window_left_workspace {
+            let previous_idx = column_idx.checked_sub(1);
+            let previous_view_pos = previous_idx
+                .map(|idx| self.column_x(idx) - self.options.layout.gaps - self.working_area.loc.x);
+            (previous_idx, previous_view_pos)
+        } else {
+            (previous_idx, previous_view_pos)
+        };
+
+        let column = &mut self.columns[column_idx];
+        column.activate_window(window);
+        self.activate_column_from_grid(column_idx, previous_idx, previous_view_pos);
+
+        true
+    }
+
+    pub fn activate_tile_in_column(&mut self, col_idx: usize, tile_idx: usize) -> bool {
+        let Some(column) = self.columns.get_mut(col_idx) else {
+            return false;
+        };
+
+        if !column.activate_idx(tile_idx) {
+            return false;
+        }
+
+        self.data[col_idx].update(column);
+
+        true
+    }
+
+    fn activate_column_from_grid(
+        &mut self,
+        idx: usize,
+        prev_idx: Option<usize>,
+        target_x: Option<f64>,
+    ) {
+        let new_view_offset = self.compute_new_view_offset_for_column(target_x, idx, prev_idx);
+        self.view_offset = ViewOffset::Static(new_view_offset);
+
+        if self.active_column_idx != idx {
+            self.active_column_idx = idx;
+        }
+
+        self.activate_prev_column_on_removal = None;
+        self.view_offset_to_restore = None;
+        self.interactive_resize = None;
     }
 
     pub fn start_close_animation_for_window(
@@ -1536,6 +1899,25 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
     }
 
+    pub fn start_close_animation_for_window_at(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        window: &W::Id,
+        tile_size: Size<f64, Logical>,
+        tile_pos: Point<f64, Logical>,
+        blocker: TransactionBlocker,
+    ) {
+        let Some(snapshot) = self
+            .tiles_with_render_positions_mut(false)
+            .find(|(tile, _)| tile.window().id() == window)
+            .and_then(|(tile, _)| tile.take_unmap_snapshot())
+        else {
+            return;
+        };
+
+        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+    }
+
     fn start_close_animation_for_tile(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -1578,41 +1960,141 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             .any(|col| col.start_open_animation(id))
     }
 
-    pub fn focus_left(&mut self) -> bool {
-        if self.active_column_idx == 0 {
-            return false;
+    pub fn has_window(&self, window: &W::Id) -> bool {
+        self.position_of(window).is_some()
+    }
+
+    /// Returns (column index, tile index within column) of the window.
+    pub fn position_of(&self, window: &W::Id) -> Option<(usize, usize)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .find_map(|(col_idx, col)| col.position(window).map(|tile_idx| (col_idx, tile_idx)))
+    }
+
+    fn column_is_interactive(&self, idx: usize) -> bool {
+        self.columns[idx].has_visible_tiles()
+    }
+
+    /// Nearest interactive (non-placeholder) column strictly left of `from`.
+    fn prev_interactive_column(&self, from: usize) -> Option<usize> {
+        (0..from).rev().find(|&idx| self.column_is_interactive(idx))
+    }
+
+    /// Nearest interactive (non-placeholder) column strictly right of `from`.
+    fn next_interactive_column(&self, from: usize) -> Option<usize> {
+        (from + 1..self.columns.len()).find(|&idx| self.column_is_interactive(idx))
+    }
+
+    /// Moves activation off a placeholder column, if any interactive column exists.
+    fn ensure_active_column_interactive(&mut self) {
+        if self.columns.is_empty() {
+            return;
         }
-        self.activate_column(self.active_column_idx - 1);
+        if self.columns[self.active_column_idx].has_visible_tiles() {
+            return;
+        }
+        let idx = self
+            .next_interactive_column(self.active_column_idx)
+            .or_else(|| self.prev_interactive_column(self.active_column_idx));
+        if let Some(idx) = idx {
+            // It takes the place of a column that is gone.
+            self.activate_column_from(None, idx, self.options.animations.window_movement.0);
+        }
+    }
+
+    fn first_interactive_column(&self) -> Option<usize> {
+        (0..self.columns.len()).find(|&idx| self.column_is_interactive(idx))
+    }
+
+    fn last_interactive_column(&self) -> Option<usize> {
+        (0..self.columns.len())
+            .rev()
+            .find(|&idx| self.column_is_interactive(idx))
+    }
+
+    /// Real index of the `index`-th (0-based) interactive column.
+    fn nth_interactive_column(&self, index: usize) -> Option<usize> {
+        (0..self.columns.len())
+            .filter(|&idx| self.column_is_interactive(idx))
+            .nth(index)
+    }
+
+    /// Nearest move target strictly left of `from`.
+    fn prev_move_target_column(&self, from: usize, targets: MoveTargets) -> Option<usize> {
+        match targets {
+            MoveTargets::AllColumns => from.checked_sub(1),
+            MoveTargets::Interactive => self.prev_interactive_column(from),
+        }
+    }
+
+    /// Nearest move target strictly right of `from`.
+    fn next_move_target_column(&self, from: usize, targets: MoveTargets) -> Option<usize> {
+        match targets {
+            MoveTargets::AllColumns => (from + 1 < self.columns.len()).then_some(from + 1),
+            MoveTargets::Interactive => self.next_interactive_column(from),
+        }
+    }
+
+    fn first_move_target_column(&self, targets: MoveTargets) -> Option<usize> {
+        match targets {
+            MoveTargets::AllColumns => (!self.columns.is_empty()).then_some(0),
+            MoveTargets::Interactive => self.first_interactive_column(),
+        }
+    }
+
+    fn last_move_target_column(&self, targets: MoveTargets) -> Option<usize> {
+        match targets {
+            MoveTargets::AllColumns => self.columns.len().checked_sub(1),
+            MoveTargets::Interactive => self.last_interactive_column(),
+        }
+    }
+
+    /// Real index of the `index`-th (0-based) move target.
+    fn nth_move_target_column(&self, index: usize, targets: MoveTargets) -> Option<usize> {
+        match targets {
+            MoveTargets::AllColumns => (index < self.columns.len()).then_some(index),
+            MoveTargets::Interactive => self.nth_interactive_column(index),
+        }
+    }
+
+    pub fn focus_left(&mut self) -> bool {
+        let Some(idx) = self.prev_interactive_column(self.active_column_idx) else {
+            return false;
+        };
+        self.activate_column(idx);
         true
     }
 
     pub fn focus_right(&mut self) -> bool {
-        if self.active_column_idx + 1 >= self.columns.len() {
+        let Some(idx) = self.next_interactive_column(self.active_column_idx) else {
             return false;
-        }
-
-        self.activate_column(self.active_column_idx + 1);
+        };
+        self.activate_column(idx);
         true
     }
 
     pub fn focus_column_first(&mut self) {
-        self.activate_column(0);
+        if let Some(idx) = self.first_interactive_column() {
+            self.activate_column(idx);
+        }
     }
 
     pub fn focus_column_last(&mut self) {
-        if self.columns.is_empty() {
-            return;
+        if let Some(idx) = self.last_interactive_column() {
+            self.activate_column(idx);
         }
-
-        self.activate_column(self.columns.len() - 1);
     }
 
     pub fn focus_column(&mut self, index: usize) {
-        if self.columns.is_empty() {
+        let last = self.last_interactive_column();
+        let Some(idx) = self
+            .nth_interactive_column(index.saturating_sub(1))
+            .or(last)
+        else {
             return;
-        }
-
-        self.activate_column(index.saturating_sub(1).min(self.columns.len() - 1));
+        };
+        self.activate_column(idx);
     }
 
     pub fn focus_window_in_column(&mut self, index: u8) {
@@ -1699,12 +2181,15 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.columns[self.active_column_idx].focus_bottom()
     }
 
-    pub fn move_column_to_index(&mut self, index: usize, focus: bool) {
-        if self.columns.is_empty() {
+    pub fn move_column_to_index(&mut self, index: usize, targets: MoveTargets, focus: bool) {
+        let last = self.last_move_target_column(targets);
+        let Some(target) = self
+            .nth_move_target_column(index.saturating_sub(1), targets)
+            .or(last)
+        else {
             return;
-        }
-
-        self.move_column_to(index.saturating_sub(1).min(self.columns.len() - 1), focus);
+        };
+        self.move_column_to(target, focus);
     }
 
     fn move_column_to(&mut self, new_idx: usize, focus: bool) {
@@ -1729,14 +2214,21 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let new_col_x = self.column_x(new_idx);
         self.columns[new_idx].animate_move_x_from(current_col_x - new_col_x);
 
-        // All columns in between moved by the width of the column that we just moved.
+        // All columns in between moved by the width of the column that we just moved. Except
+        // placeholder columns: they take no width in the strip, so crossing one moves nothing.
         let others_x_offset = next_col_x - current_col_x;
         if self.active_column_idx < new_idx {
-            for col in &mut self.columns[self.active_column_idx..new_idx] {
+            for col in self.columns[self.active_column_idx..new_idx]
+                .iter_mut()
+                .filter(|col| col.has_visible_tiles())
+            {
                 col.animate_move_x_from(others_x_offset);
             }
         } else {
-            for col in &mut self.columns[new_idx + 1..=self.active_column_idx] {
+            for col in self.columns[new_idx + 1..=self.active_column_idx]
+                .iter_mut()
+                .filter(|col| col.has_visible_tiles())
+            {
                 col.animate_move_x_from(-others_x_offset);
             }
         }
@@ -1745,49 +2237,255 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         if focus {
             self.activate_column_with_anim_config(new_idx, config);
         } else {
+            // The column that took the place of the moved one becomes active. If that's a
+            // placeholder, take the next interactive column in the direction of the move, as if
+            // the placeholder wasn't there. At the latest, that's the moved column itself.
+            let old_idx = self.active_column_idx;
+            let idx = if self.column_is_interactive(old_idx) {
+                old_idx
+            } else if old_idx < new_idx {
+                self.next_interactive_column(old_idx).unwrap_or(old_idx)
+            } else {
+                self.prev_interactive_column(old_idx).unwrap_or(old_idx)
+            };
+
             // Make sure the newly active window stays in view.
-            self.animate_view_offset_to_column_with_config(
-                None,
-                self.active_column_idx,
-                None,
-                config,
-            );
+            self.animate_view_offset_to_column_with_config(None, idx, None, config);
+            self.active_column_idx = idx;
             // Clear flags since the active window changed.
             self.activate_prev_column_on_removal = None;
             self.view_offset_to_restore = None;
         }
     }
 
-    pub fn move_left(&mut self, focus: bool) -> bool {
-        if self.active_column_idx == 0 {
+    /// Minimizes or restores a window.
+    ///
+    /// Minimizing removes the tile through the standard removal path (correct focus, view and
+    /// neighbor animations) and reinserts it as an invisible zero-width placeholder column at
+    /// the window's spot. A window minimized out of a multi-window column becomes its own
+    /// placeholder column right of it; restoring makes it a new column there. The window itself
+    /// is never resized or configured.
+    pub fn set_window_minimized(&mut self, window: &W::Id, minimize: bool) -> bool {
+        let Some((col_idx, tile_idx)) = self.position_of(window) else {
+            return false;
+        };
+        if self.columns[col_idx].tiles[tile_idx]
+            .window()
+            .is_minimized()
+            == minimize
+        {
             return false;
         }
 
-        self.move_column_to(self.active_column_idx - 1, focus);
-        true
-    }
+        if minimize {
+            let solo = self.columns[col_idx].tiles.len() == 1;
+            let insert_idx = if solo { col_idx } else { col_idx + 1 };
 
-    pub fn move_right(&mut self, focus: bool) -> bool {
-        let new_idx = self.active_column_idx + 1;
-        if new_idx >= self.columns.len() {
-            return false;
+            // The last window shown gets back to its place when it's restored.
+            let shown = self.columns.iter().filter(|col| col.has_visible_tiles());
+            let minimized_x = (solo && shown.count() == 1)
+                .then(|| self.column_x(col_idx) - self.target_view_pos());
+
+            // Minimized columns have zero width. When hiding the rightmost window, refit the
+            // viewport to the new visible edge and remember where its predecessor would sit.
+            let refill = solo
+                && col_idx == self.active_column_idx
+                && !self.view_offset.is_gesture()
+                && self.next_interactive_column(col_idx).is_none()
+                && self.prev_interactive_column(col_idx).is_some()
+                && self
+                    .columns
+                    .iter()
+                    .all(|col| !col.has_visible_tiles() || col.sizing_mode().is_normal());
+            let removed = self.remove_tile_by_idx(col_idx, tile_idx, Transaction::new(), None);
+            if refill && !self.is_centering_focused_column() {
+                let idx = self.active_column_idx;
+                let offset = self.compute_new_view_offset_for_rightmost_column(idx);
+                self.animate_view_offset(idx, offset);
+                self.activate_prev_column_on_removal = self
+                    .prev_interactive_column(idx)
+                    .map(|prev| self.compute_new_view_offset_for_rightmost_column(prev));
+            }
+            let RemovedTile {
+                mut tile,
+                width,
+                is_full_width,
+                ..
+            } = removed;
+
+            tile.stop_move_animations();
+            tile.alpha_animation = None;
+            tile.window_mut().set_minimized(true);
+            tile.minimized_at = Some(super::tile::next_minimize_seq());
+            tile.minimized_x = minimized_x;
+
+            // Size the minimized window so its grid thumbnail matches a normal full-height
+            // column, like every other minimized window. A solo window keeps its own width
+            // and column position but is filled to full height (many windows sit at less than
+            // full height — presets, manual resizes, short auto columns — and would otherwise
+            // show as a stunted thumbnail among full-height ones). A window expelled out of a
+            // multi-window column additionally takes the default column width.
+            let (width, is_full_width) = if solo {
+                // Fullscreen/maximized windows keep their special sizing (a resize request here
+                // would drop them out of it); everything else is filled to full height.
+                if tile.sizing_mode().is_normal() {
+                    let gaps = self.options.layout.gaps;
+                    let resolved_h = self.working_area.size.h - gaps * 2.;
+                    let cur_w = tile.tile_size().w;
+                    tile.request_tile_size(
+                        Size::from((cur_w.max(1.), resolved_h.max(1.))),
+                        false,
+                        None,
+                    );
+                }
+                (width, is_full_width)
+            } else {
+                let width = ColumnWidth::from(
+                    self.options
+                        .layout
+                        .default_column_width
+                        .unwrap_or(PresetSize::Proportion(0.5)),
+                );
+                let gaps = self.options.layout.gaps;
+                let resolved_w = match width {
+                    ColumnWidth::Proportion(p) => (self.working_area.size.w - gaps) * p - gaps,
+                    ColumnWidth::Fixed(w) => w,
+                };
+                let resolved_h = self.working_area.size.h - gaps * 2.;
+                tile.request_tile_size(
+                    Size::from((resolved_w.max(1.), resolved_h.max(1.))),
+                    false,
+                    None,
+                );
+                (width, false)
+            };
+
+            self.add_tile(Some(insert_idx), tile, false, width, is_full_width, None);
+        } else {
+            let removed = self.remove_tile_by_idx(col_idx, tile_idx, Transaction::new(), None);
+            let RemovedTile {
+                mut tile,
+                width,
+                is_full_width,
+                ..
+            } = removed;
+
+            tile.window_mut().set_minimized(false);
+            tile.minimized_at = None;
+            let x = tile.minimized_x.take();
+            let nothing_shown = !self.columns.iter().any(|col| col.has_visible_tiles());
+
+            self.add_tile(Some(col_idx), tile, false, width, is_full_width, None);
+
+            if let Some(x) = x.filter(|_| nothing_shown) {
+                let target_x = self.column_x(col_idx) - x;
+                self.view_offset = ViewOffset::Static(self.compute_new_view_offset_for_column(
+                    Some(target_x),
+                    col_idx,
+                    None,
+                ));
+            }
         }
 
-        self.move_column_to(new_idx, focus);
         true
     }
 
-    pub fn move_column_to_first(&mut self, focus: bool) {
-        self.move_column_to(0, focus);
+    pub fn move_left(&mut self, targets: MoveTargets, focus: bool) -> bool {
+        let Some(target) = self.prev_move_target_column(self.active_column_idx, targets) else {
+            return false;
+        };
+        self.move_column_to(target, focus);
+        true
     }
 
-    pub fn move_column_to_last(&mut self, focus: bool) {
-        if self.columns.is_empty() {
+    pub fn move_right(&mut self, targets: MoveTargets, focus: bool) -> bool {
+        let Some(target) = self.next_move_target_column(self.active_column_idx, targets) else {
+            return false;
+        };
+        self.move_column_to(target, focus);
+        true
+    }
+
+    pub fn move_column_to_first(&mut self, targets: MoveTargets, focus: bool) {
+        if let Some(target) = self.first_move_target_column(targets) {
+            self.move_column_to(target, focus);
+        }
+    }
+
+    pub fn move_column_to_last(&mut self, targets: MoveTargets, focus: bool) {
+        if let Some(target) = self.last_move_target_column(targets) {
+            self.move_column_to(target, focus);
+        }
+    }
+
+    /// Index of the placeholder column that holds this minimized window, if it is in one.
+    fn placeholder_column_of(&self, window: &W::Id) -> Option<usize> {
+        let (col_idx, _) = self.position_of(window)?;
+        (!self.columns[col_idx].has_visible_tiles()).then_some(col_idx)
+    }
+
+    /// Moves the placeholder column of a minimized window one column in `direction`.
+    ///
+    /// A minimized window can never be the active column, so its cell cannot be reordered through
+    /// the usual active-column moves. This keeps it minimized instead of restoring it first.
+    pub fn move_minimized_column_in_direction(
+        &mut self,
+        window: &W::Id,
+        direction: ScrollDirection,
+    ) -> bool {
+        let Some(from) = self.placeholder_column_of(window) else {
+            return false;
+        };
+        let to = match direction {
+            ScrollDirection::Left => from.checked_sub(1),
+            ScrollDirection::Right => (from + 1 < self.columns.len()).then_some(from + 1),
+        };
+        let Some(to) = to else {
+            return false;
+        };
+        self.move_placeholder_column(from, to);
+        true
+    }
+
+    /// Moves the placeholder column of a minimized window to `new_idx`, clamped to the strip.
+    pub fn move_minimized_column_to(&mut self, window: &W::Id, new_idx: usize) -> bool {
+        let Some(from) = self.placeholder_column_of(window) else {
+            return false;
+        };
+        let new_idx = new_idx.min(self.columns.len() - 1);
+        if from == new_idx {
+            return false;
+        }
+        self.move_placeholder_column(from, new_idx);
+        true
+    }
+
+    /// Reorders a placeholder (all-minimized) column.
+    ///
+    /// Placeholder columns take no width in the strip, so nothing there visibly moves: neither the
+    /// view offset nor any move animation needs adjusting. Only the grid overview shows the change,
+    /// and its rearrange animation carries the cell to its new spot.
+    fn move_placeholder_column(&mut self, from: usize, to: usize) {
+        if from == to {
             return;
         }
 
-        let new_idx = self.columns.len() - 1;
-        self.move_column_to(new_idx, focus);
+        let mut column = self.columns.remove(from);
+        let data = self.data.remove(from);
+        cancel_resize_for_column(&mut self.interactive_resize, &mut column);
+        self.columns.insert(to, column);
+        self.data.insert(to, data);
+
+        // Keep the activation on the same column.
+        self.active_column_idx = if self.active_column_idx == from {
+            to
+        } else if from < to && (from..=to).contains(&self.active_column_idx) {
+            self.active_column_idx - 1
+        } else if to < from && (to..=from).contains(&self.active_column_idx) {
+            self.active_column_idx + 1
+        } else {
+            self.active_column_idx
+        };
     }
 
     pub fn move_down(&mut self, focus: bool) -> bool {
@@ -1829,18 +2527,23 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         };
 
         let source_column = &self.columns[source_col_idx];
+
+        // Minimized windows are never moved by layout operations.
+        if source_column.tiles[source_tile_idx].window().is_minimized() {
+            return;
+        }
+
         let prev_off = source_column.tile_offset(source_tile_idx);
 
         let source_tile_was_active = self.active_column_idx == source_col_idx
             && source_column.active_tile_idx == source_tile_idx;
 
         if source_column.tiles.len() == 1 {
-            if source_col_idx == 0 {
+            // Consume into the adjacent interactive column; placeholder columns are
+            // invisible to window operations.
+            let Some(target_column_idx) = self.prev_interactive_column(source_col_idx) else {
                 return;
-            }
-
-            // Move into adjacent column.
-            let target_column_idx = source_col_idx - 1;
+            };
 
             let offset = if self.active_column_idx <= source_col_idx {
                 // Tiles to the right animate from the following column.
@@ -1939,6 +2642,11 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let cur_x = self.column_x(source_col_idx);
 
         let source_column = &self.columns[source_col_idx];
+        // Minimized windows are never moved by layout operations.
+        if source_column.tiles[source_tile_idx].window().is_minimized() {
+            return;
+        }
+
         let mut offset = source_column.render_offset();
         let prev_off = source_column.tile_offset(source_tile_idx);
 
@@ -1946,15 +2654,17 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             && source_column.active_tile_idx == source_tile_idx;
 
         if source_column.tiles.len() == 1 {
-            if source_col_idx + 1 == self.columns.len() {
+            // Consume into the adjacent interactive column; placeholder columns are
+            // invisible to window operations.
+            let Some(next_interactive) = self.next_interactive_column(source_col_idx) else {
                 return;
-            }
+            };
 
-            // Move into adjacent column.
-            let target_column_idx = source_col_idx;
+            // Removing the source column shifts the target one index left.
+            let target_column_idx = next_interactive - 1;
 
-            offset.x += cur_x - self.column_x(source_col_idx + 1);
-            offset -= self.columns[source_col_idx + 1].render_offset();
+            offset.x += cur_x - self.column_x(next_interactive);
+            offset -= self.columns[next_interactive].render_offset();
 
             if source_tile_was_active {
                 // Make sure the target column gets activated.
@@ -2011,19 +2721,31 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return;
         }
 
-        if self.active_column_idx == self.columns.len() - 1 {
+        let target_column_idx = self.active_column_idx;
+        if !self.column_is_interactive(target_column_idx) {
             return;
         }
 
-        let target_column_idx = self.active_column_idx;
-        let source_column_idx = self.active_column_idx + 1;
+        // Consume from the adjacent interactive column; placeholder columns are invisible
+        // to window operations. Tabbed columns can hold minimized tabs in place, so take
+        // the first visible tile.
+        let Some(source_column_idx) = self.next_interactive_column(target_column_idx) else {
+            return;
+        };
+        let Some(source_tile_idx) = self.columns[source_column_idx]
+            .visible_tile_indices()
+            .next()
+        else {
+            return;
+        };
 
         let mut offset = self.columns[source_column_idx].render_offset();
         offset.x += self.column_x(source_column_idx);
         offset.x -= self.column_x(target_column_idx);
-        let prev_off = self.columns[source_column_idx].tile_offset(0);
+        let prev_off = self.columns[source_column_idx].tile_offset(source_tile_idx);
 
-        let removed = self.remove_tile_by_idx(source_column_idx, 0, Transaction::new(), None);
+        let removed =
+            self.remove_tile_by_idx(source_column_idx, source_tile_idx, Transaction::new(), None);
         self.add_tile_to_column(target_column_idx, None, removed.tile, false);
 
         let target_column = &mut self.columns[target_column_idx];
@@ -2044,11 +2766,15 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let cur_x = self.column_x(source_col_idx);
 
         let source_column = &self.columns[self.active_column_idx];
-        if source_column.tiles.len() == 1 {
+
+        // Minimized tabs ride along in place and are never expelled; the column counts as
+        // single-window when only one tile is visible.
+        let visible: Vec<usize> = source_column.visible_tile_indices().collect();
+        if visible.len() < 2 {
             return;
         }
 
-        let source_tile_idx = source_column.tiles.len() - 1;
+        let source_tile_idx = *visible.last().unwrap();
 
         let mut offset = source_column.render_offset();
         let prev_off = source_column.tile_offset(source_tile_idx);
@@ -2072,31 +2798,52 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         new_col.tiles[0].animate_move_from(offset);
     }
 
-    pub fn swap_window_in_direction(&mut self, direction: ScrollDirection, focus: bool) {
+    pub fn swap_window_in_direction(
+        &mut self,
+        direction: ScrollDirection,
+        targets: MoveTargets,
+        focus: bool,
+    ) {
         if self.columns.is_empty() {
             return;
         }
 
-        // if this is the first (resp. last column), then this operation is equivalent
-        // to an `consume_or_expel_window_left` (resp. `consume_or_expel_window_right`)
-        match direction {
-            ScrollDirection::Left => {
-                if self.active_column_idx == 0 {
-                    return;
-                }
-            }
-            ScrollDirection::Right => {
-                if self.active_column_idx == self.columns.len() - 1 {
-                    return;
-                }
+        let source_column_idx = self.active_column_idx;
+
+        // Minimized windows are never moved by layout operations.
+        let source_column = &self.columns[source_column_idx];
+        if source_column.tiles[source_column.active_tile_idx]
+            .window()
+            .is_minimized()
+        {
+            return;
+        }
+
+        // Swap with the adjacent column. At the first (resp. last) target column the operation is
+        // a no-op, like `consume_or_expel_window_left` (resp. `_right`).
+        let mut target_column_idx = match direction {
+            ScrollDirection::Left => self.prev_move_target_column(source_column_idx, targets),
+            ScrollDirection::Right => self.next_move_target_column(source_column_idx, targets),
+        };
+
+        // A placeholder column has no visible tile to swap with, and moving its minimized tile
+        // into a visible column would hide it from the grid. A single-tile source exchanges whole
+        // columns below, just like `move_left`/`move_right`; anything else steps over it, as in
+        // the normal strip.
+        if let Some(idx) = target_column_idx {
+            if !self.columns[idx].has_visible_tiles()
+                && self.columns[source_column_idx].tiles.len() > 1
+            {
+                target_column_idx = match direction {
+                    ScrollDirection::Left => self.prev_interactive_column(idx),
+                    ScrollDirection::Right => self.next_interactive_column(idx),
+                };
             }
         }
 
-        let source_column_idx = self.active_column_idx;
-        let target_column_idx = self.active_column_idx.wrapping_add_signed(match direction {
-            ScrollDirection::Left => -1,
-            ScrollDirection::Right => 1,
-        });
+        let Some(target_column_idx) = target_column_idx else {
+            return;
+        };
 
         // if both source and target columns contain a single tile, then the operation is equivalent
         // to a simple column move
@@ -2129,7 +2876,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             source_column_idx,
             source_tile_idx,
             transaction.clone(),
-            None,
+            Some(self.options.animations.window_movement.0),
         );
 
         {
@@ -2303,6 +3050,11 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let gap = self.options.layout.gaps;
         let col_xs = self.column_xs(self.data.iter().copied());
         for (idx, col_x) in col_xs.take(self.columns.len()).enumerate() {
+            if !self.columns[idx].has_visible_tiles() {
+                // Placeholder columns of minimized windows don't take up any space.
+                continue;
+            }
+
             if col_x < view_x + working_x + gap {
                 // Column goes off-screen to the left.
                 continue;
@@ -2359,7 +3111,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         data.map(move |data| {
             let rv = x;
-            x += data.width + gaps;
+            // Placeholder columns (width 0) are seamless: no width, no gap.
+            if data.width > 0. {
+                x += data.width + gaps;
+            }
             rv
         })
     }
@@ -2385,6 +3140,26 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
     pub fn columns(&self) -> impl Iterator<Item = &Column<W>> {
         self.columns.iter()
+    }
+
+    pub fn stop_move_animations(&mut self) {
+        for col in &mut self.columns {
+            col.stop_move_animations();
+        }
+    }
+
+    pub fn column_tile_count(&self, col_idx: usize) -> usize {
+        self.columns
+            .get(col_idx)
+            .map(|c| c.tiles.len())
+            .unwrap_or(0)
+    }
+
+    pub fn column_active_tile_idx(&self, col_idx: usize) -> usize {
+        self.columns
+            .get(col_idx)
+            .map(|c| c.active_tile_idx)
+            .unwrap_or(0)
     }
 
     fn columns_mut(&mut self) -> impl Iterator<Item = (&mut Column<W>, f64)> + '_ {
@@ -2488,39 +3263,56 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         // the IPC in progress.
         let view_pos = self.column_x(self.active_column_idx) + self.view_offset.stationary();
 
+        // External consumers see the interactive world: placeholder columns take no column
+        // number, minimized windows report no position.
+        let mut interactive_col_idx = 0;
         self.columns
             .iter()
             .zip(self.column_xs(self.data.iter().copied()))
-            .enumerate()
-            .flat_map(move |(col_idx, (col, col_x))| {
+            .flat_map(move |(col, col_x)| {
+                let col_number = if col.has_visible_tiles() {
+                    interactive_col_idx += 1;
+                    Some(interactive_col_idx)
+                } else {
+                    None
+                };
+
                 // Do not include animated render offset here consistently with floating.
                 let col_off = Point::from((col_x - view_pos, 0.));
 
-                col.tiles()
-                    .enumerate()
-                    .map(move |(tile_idx, (tile, tile_off))| {
-                        // Do not include animated render offset here consistently with floating.
-                        let pos = col_off + tile_off;
-                        // Round to physical pixels.
-                        let pos = pos.to_physical_precise_round(scale).to_logical(scale);
+                let mut visible_tile_idx = 0;
+                col.tiles().map(move |(tile, tile_off)| {
+                    let minimized = tile.window().is_minimized();
+                    let pos_in_scrolling_layout = if minimized {
+                        None
+                    } else {
+                        visible_tile_idx += 1;
+                        // Our indices are 1-based, consistent with the actions.
+                        col_number.map(|c| (c, visible_tile_idx))
+                    };
 
-                        let mut layout = WindowLayout {
-                            // Our indices are 1-based, consistent with the actions.
-                            pos_in_scrolling_layout: Some((col_idx + 1, tile_idx + 1)),
-                            tile_pos_in_workspace_view: Some(pos.into()),
-                            ..tile.ipc_layout_template()
-                        };
+                    // Do not include animated render offset here consistently with floating.
+                    let pos = col_off + tile_off;
+                    // Round to physical pixels.
+                    let pos = pos.to_physical_precise_round(scale).to_logical(scale);
 
-                        // Clear out tile_pos_in_workspace_view for tiles outside of the workspace
-                        // view to avoid IPC spam. E.g. so that any scrolling on a workspace with
-                        // 100 columns didn't have to send 100 window layout changes.
-                        let bbox = Rectangle::new(pos, Size::from(layout.tile_size));
-                        if bbox.intersection(view).is_none() {
-                            layout.tile_pos_in_workspace_view = None;
-                        }
+                    let mut layout = WindowLayout {
+                        pos_in_scrolling_layout,
+                        tile_pos_in_workspace_view: Some(pos.into()),
+                        ..tile.ipc_layout_template()
+                    };
 
-                        (tile, layout)
-                    })
+                    // Clear out tile_pos_in_workspace_view for tiles outside of the workspace
+                    // view to avoid IPC spam. E.g. so that any scrolling on a workspace with
+                    // 100 columns didn't have to send 100 window layout changes. Minimized windows
+                    // aren't in the view at all.
+                    let bbox = Rectangle::new(pos, Size::from(layout.tile_size));
+                    if minimized || bbox.intersection(view).is_none() {
+                        layout.tile_pos_in_workspace_view = None;
+                    }
+
+                    (tile, layout)
+                })
             })
     }
 
@@ -2710,6 +3502,17 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         cancel_resize_for_column(&mut self.interactive_resize, col);
     }
 
+    pub fn toggle_full_width_for_window(&mut self, window: &W::Id) {
+        let Some(col_idx) = self.columns.iter().position(|col| col.contains(window)) else {
+            return;
+        };
+
+        let col = &mut self.columns[col_idx];
+        col.toggle_full_width();
+
+        cancel_resize_for_column(&mut self.interactive_resize, col);
+    }
+
     pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
         if self.columns.is_empty() {
             return;
@@ -2869,6 +3672,11 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let gap = self.options.layout.gaps;
         let col_xs = self.column_xs(self.data.iter().copied());
         for (idx, col_x) in col_xs.take(self.columns.len()).enumerate() {
+            if !self.columns[idx].has_visible_tiles() {
+                // Placeholder columns of minimized windows don't take up any space.
+                continue;
+            }
+
             if col_x < view_x + working_x + gap {
                 // Column goes off-screen to the left.
                 continue;
@@ -3297,6 +4105,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return true;
         }
 
+        // Only interactive columns are snap targets; with none, keep the offset as is.
+        if !self.columns.iter().any(Column::has_visible_tiles) {
+            self.view_offset = ViewOffset::Static(current_view_offset);
+            return true;
+        }
+
         // Figure out where the gesture would stop after deceleration.
         let end_pos = gesture.tracker.projected_end_pos() * norm_factor;
         let target_view_offset = end_pos + gesture.delta_from_tracker;
@@ -3319,6 +4133,11 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         if self.is_centering_focused_column() {
             let mut col_x = 0.;
             for (col_idx, col) in self.columns.iter().enumerate() {
+                // Placeholder columns take no width and no gap, and are not snap targets.
+                if !col.has_visible_tiles() {
+                    continue;
+                }
+
                 let col_w = col.width();
                 let mode = col.sizing_mode();
 
@@ -3357,12 +4176,26 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             // With weird enough left strut and perhaps a maximized small fixed-size window, you
             // can make the second window's left snap be further to the left than the first
             // window's. The same goes for the rightmost snap.
+            //
+            // Only interactive columns are snap targets: placeholder columns take no width and no
+            // gap, and are invisible to window operations. The guard above ensures at least one
+            // exists.
             let mut leftmost_snap = None;
             let mut rightmost_snap = None;
-            let last_col_idx = self.columns.len() - 1;
+            let first_col_idx = (0..self.columns.len())
+                .find(|&i| self.column_is_interactive(i))
+                .unwrap();
+            let last_col_idx = (0..self.columns.len())
+                .rev()
+                .find(|&i| self.column_is_interactive(i))
+                .unwrap();
 
-            let mut col_x = 0.;
             for (col_idx, col) in self.columns.iter().enumerate() {
+                if !col.has_visible_tiles() {
+                    continue;
+                }
+
+                let col_x = self.column_x(col_idx);
                 let col_w = col.width();
                 let mode = col.sizing_mode();
 
@@ -3381,7 +4214,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                     let view_pos = col_x;
                     snapping_points.push(Snap { view_pos, col_idx });
 
-                    if col_idx == 0 {
+                    if col_idx == first_col_idx {
                         leftmost_snap = Some(view_pos);
                     } else if col_idx == last_col_idx {
                         rightmost_snap = Some(view_pos);
@@ -3406,7 +4239,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                     });
 
                     // Initialize our boundary snaps in case the overflowing check is true.
-                    if col_idx == 0 {
+                    if col_idx == first_col_idx {
                         leftmost_snap = Some(center);
                     } else if col_idx == last_col_idx {
                         rightmost_snap = Some(center);
@@ -3425,19 +4258,21 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                                 .is_some()
                     };
 
-                    let next_col_w = self.columns.get(col_idx + 1).map(|c| c.width());
+                    let next_col_w = self
+                        .next_interactive_column(col_idx)
+                        .map(|i| self.columns[i].width());
                     if !is_overflowing(next_col_w) {
                         let view_pos = col_x - padding - left_strut;
                         snapping_points.push(Snap { view_pos, col_idx });
 
-                        if col_idx == 0 {
+                        if col_idx == first_col_idx {
                             leftmost_snap = Some(view_pos);
                         }
                     }
 
-                    let prev_col_w = col_idx
-                        .checked_sub(1)
-                        .and_then(|idx| self.columns.get(idx).map(|c| c.width()));
+                    let prev_col_w = self
+                        .prev_interactive_column(col_idx)
+                        .map(|i| self.columns[i].width());
                     if !is_overflowing(prev_col_w) {
                         let view_pos = col_x + col_w + padding + right_strut - view_width;
                         snapping_points.push(Snap { view_pos, col_idx });
@@ -3447,8 +4282,6 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                         }
                     }
                 }
-
-                col_x += col_w + gaps;
             }
 
             // Prevent the gesture from easily snapping further than the first/last column,
@@ -3484,6 +4317,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             if target_view_offset >= current_view_offset {
                 for col_idx in (new_col_idx + 1)..self.columns.len() {
                     let col = &self.columns[col_idx];
+                    // Placeholder columns are invisible to focus.
+                    if !col.has_visible_tiles() {
+                        continue;
+                    }
                     let col_x = self.column_x(col_idx);
                     let col_w = col.width();
                     let mode = col.sizing_mode();
@@ -3518,6 +4355,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             } else {
                 for col_idx in (0..new_col_idx).rev() {
                     let col = &self.columns[col_idx];
+                    // Placeholder columns are invisible to focus.
+                    if !col.has_visible_tiles() {
+                        continue;
+                    }
                     let col_x = self.column_x(col_idx);
                     let col_w = col.width();
                     let mode = col.sizing_mode();
@@ -3848,6 +4689,24 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         if !self.columns.is_empty() {
             assert!(self.active_column_idx < self.columns.len());
 
+            // The active column must be interactive whenever any interactive column exists.
+            if self.columns.iter().any(Column::has_visible_tiles) {
+                assert!(
+                    self.columns[self.active_column_idx].has_visible_tiles(),
+                    "the active column must not be a placeholder"
+                );
+            }
+
+            for col in &self.columns {
+                // The active tile must be visible whenever the column has visible tiles.
+                if col.has_visible_tiles() {
+                    assert!(
+                        !col.tiles[col.active_tile_idx].window().is_minimized(),
+                        "the active tile must not be minimized"
+                    );
+                }
+            }
+
             for (column, data) in zip(&self.columns, &self.data) {
                 assert!(Rc::ptr_eq(&self.options, &column.options));
                 assert_eq!(self.clock, column.clock);
@@ -3975,7 +4834,12 @@ impl ColumnData {
     }
 
     pub fn update<W: LayoutElement>(&mut self, column: &Column<W>) {
-        self.width = column.width();
+        // Placeholder columns (all tiles minimized) take no width in the strip.
+        self.width = if column.has_visible_tiles() {
+            column.width()
+        } else {
+            0.
+        };
     }
 }
 
@@ -3991,7 +4855,13 @@ impl TileData {
     }
 
     pub fn update<W: LayoutElement>(&mut self, tile: &Tile<W>) {
-        self.size = tile.tile_size();
+        // Minimized tiles are layout-neutral: zero size in the column, while the window itself
+        // keeps its real size untouched.
+        self.size = if tile.window().is_minimized() {
+            Size::default()
+        } else {
+            tile.tile_size()
+        };
         self.interactively_resizing_by_left_edge = tile
             .window()
             .interactive_resize_data()
@@ -4241,6 +5111,8 @@ impl<W: LayoutElement> Column<W> {
         let offsets = self.tile_offsets_iter(self.data.iter().copied());
         let tabs = zip(&self.tiles, offsets)
             .enumerate()
+            // Minimized tabs don't get a tab indicator entry.
+            .filter(|(_, (tile, _))| !tile.window().is_minimized())
             .map(|(tile_idx, (tile, tile_off))| {
                 let is_active = tile_idx == active_idx;
                 let is_urgent = tile.window().is_urgent();
@@ -4254,15 +5126,24 @@ impl<W: LayoutElement> Column<W> {
         // many changes to the code for too little benefit (it's mostly invisible anyway).
         let enabled = self.display_mode == ColumnDisplay::Tabbed && self.sizing_mode().is_normal();
 
+        let visible_tiles = self
+            .tiles
+            .iter()
+            .filter(|tile| !tile.window().is_minimized())
+            .count();
         self.tab_indicator.update_render_elements(
             enabled,
             self.tab_indicator_area(),
             view_rect,
-            self.tiles.len(),
+            visible_tiles,
             tabs,
             is_active,
             self.scale,
         );
+    }
+
+    pub fn column_width(&self) -> &ColumnWidth {
+        &self.width
     }
 
     pub fn is_pending_fullscreen(&self) -> bool {
@@ -4359,6 +5240,14 @@ impl<W: LayoutElement> Column<W> {
         });
     }
 
+    fn stop_move_animations(&mut self) {
+        self.move_x_animation = None;
+        self.move_y_animation = None;
+        for tile in &mut self.tiles {
+            tile.stop_move_animations();
+        }
+    }
+
     pub fn offset_move_anim_current(&mut self, offset: f64) {
         if let Some(move_) = self.move_x_animation.as_mut() {
             // If the anim is almost done, there's little point trying to offset it; we can let
@@ -4441,6 +5330,22 @@ impl<W: LayoutElement> Column<W> {
         }
     }
 
+    /// Whether this column has any non-minimized tiles.
+    ///
+    /// A column whose every tile is minimized is a placeholder: it keeps its index in the strip
+    /// but contributes no width and is skipped by focus and column operations.
+    pub fn has_visible_tiles(&self) -> bool {
+        self.tiles.iter().any(|tile| !tile.window().is_minimized())
+    }
+
+    fn visible_tile_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, tile)| !tile.window().is_minimized())
+            .map(|(idx, _)| idx)
+    }
+
     pub fn contains(&self, window: &W::Id) -> bool {
         self.tiles
             .iter()
@@ -4456,6 +5361,10 @@ impl<W: LayoutElement> Column<W> {
     }
 
     fn activate_idx(&mut self, idx: usize) -> bool {
+        if self.tiles[idx].window().is_minimized() {
+            return false;
+        }
+
         if self.active_tile_idx == idx {
             return false;
         }
@@ -4606,6 +5515,10 @@ impl<W: LayoutElement> Column<W> {
         let sizing_mode = self.pending_sizing_mode();
         if matches!(sizing_mode, SizingMode::Fullscreen | SizingMode::Maximized) {
             for (tile_idx, tile) in self.tiles.iter_mut().enumerate() {
+                if tile.window().is_minimized() {
+                    continue;
+                }
+
                 // In tabbed mode, only the visible window participates in the transaction.
                 let is_active = tile_idx == self.active_tile_idx;
                 let transaction = if self.display_mode == ColumnDisplay::Tabbed && !is_active {
@@ -4640,6 +5553,22 @@ impl<W: LayoutElement> Column<W> {
             .iter()
             .map(Tile::max_size_nonfullscreen)
             .collect();
+
+        // Minimized tiles are layout-neutral: they take no space, impose no constraints, and
+        // receive no configures (their windows keep their size untouched).
+        let minimized: Vec<bool> = self
+            .tiles
+            .iter()
+            .map(|tile| tile.window().is_minimized())
+            .collect();
+        let mut min_size = min_size;
+        let mut max_size = max_size;
+        for (idx, is_minimized) in minimized.iter().enumerate() {
+            if *is_minimized {
+                min_size[idx] = Size::from((1., 0.));
+                max_size[idx] = Size::from((0., 0.));
+            }
+        }
 
         // Compute the column width.
         let min_width = min_size
@@ -4680,11 +5609,9 @@ impl<W: LayoutElement> Column<W> {
         // to other windows' min sizes.
         let mut max_non_auto_window_height = None;
         if self.tiles.len() > 1 && !is_tabbed {
-            if let Some(non_auto_idx) = self
-                .data
-                .iter()
-                .position(|data| !matches!(data.height, WindowHeight::Auto { .. }))
-            {
+            if let Some(non_auto_idx) = zip(&self.data, &minimized).position(|(data, minimized)| {
+                !*minimized && !matches!(data.height, WindowHeight::Auto { .. })
+            }) {
                 let min_height_taken = min_size
                     .iter()
                     .enumerate()
@@ -4738,9 +5665,11 @@ impl<W: LayoutElement> Column<W> {
         // In tabbed display mode, fill fixed heights right away.
         if is_tabbed {
             // All tiles have the same height, equal to the height of the only fixed tile (if any).
-            let tabbed_height = heights
-                .iter()
-                .find_map(|h| {
+            let tabbed_height = zip(&heights, &minimized)
+                .find_map(|(h, minimized)| {
+                    if *minimized {
+                        return None;
+                    }
                     if let WindowHeight::Fixed(h) = h {
                         Some(*h)
                     } else {
@@ -4766,7 +5695,15 @@ impl<W: LayoutElement> Column<W> {
             // The following logic will apply individual min/max height, etc.
         }
 
-        let gaps_left = self.options.layout.gaps * (self.tiles.len() + 1) as f64;
+        // Force minimized tiles to zero height, after the tabbed fill above.
+        for (h, is_minimized) in zip(&mut heights, &minimized) {
+            if *is_minimized {
+                *h = WindowHeight::Fixed(0.);
+            }
+        }
+
+        let visible_tiles = minimized.iter().filter(|m| !**m).count();
+        let gaps_left = self.options.layout.gaps * (visible_tiles + 1) as f64;
         let mut height_left = working_size.h - gaps_left;
         let mut auto_tiles_left = self.tiles.len();
 
@@ -4882,6 +5819,10 @@ impl<W: LayoutElement> Column<W> {
                 unreachable!()
             };
 
+            if minimized[tile_idx] {
+                continue;
+            }
+
             let size = Size::from((width, height));
 
             // In tabbed mode, only the visible window participates in the transaction.
@@ -4918,20 +5859,42 @@ impl<W: LayoutElement> Column<W> {
         self.activate_idx(idx);
     }
 
+    fn prev_visible_tile_idx(&self, from: usize) -> Option<usize> {
+        (0..from)
+            .rev()
+            .find(|&idx| !self.tiles[idx].window().is_minimized())
+    }
+
+    fn next_visible_tile_idx(&self, from: usize) -> Option<usize> {
+        (from + 1..self.tiles.len()).find(|&idx| !self.tiles[idx].window().is_minimized())
+    }
+
     fn focus_up(&mut self) -> bool {
-        self.activate_idx(self.active_tile_idx.saturating_sub(1))
+        let Some(idx) = self.prev_visible_tile_idx(self.active_tile_idx) else {
+            return false;
+        };
+        self.activate_idx(idx)
     }
 
     fn focus_down(&mut self) -> bool {
-        self.activate_idx(min(self.active_tile_idx + 1, self.tiles.len() - 1))
+        let Some(idx) = self.next_visible_tile_idx(self.active_tile_idx) else {
+            return false;
+        };
+        self.activate_idx(idx)
     }
 
     fn focus_top(&mut self) {
-        self.activate_idx(0);
+        let idx = self.visible_tile_indices().next();
+        if let Some(idx) = idx {
+            self.activate_idx(idx);
+        }
     }
 
     fn focus_bottom(&mut self) {
-        self.activate_idx(self.tiles.len() - 1);
+        let idx = self.visible_tile_indices().last();
+        if let Some(idx) = idx {
+            self.activate_idx(idx);
+        }
     }
 
     fn move_up(&mut self, focus: bool) -> bool {
@@ -5420,7 +6383,7 @@ impl<W: LayoutElement> Column<W> {
                 pos.x += tiles_width - data.size.w;
             }
 
-            if !tabbed {
+            if !tabbed && data.size.h > 0. {
                 origin.y += data.size.h + gaps;
             }
 
@@ -5454,6 +6417,41 @@ impl<W: LayoutElement> Column<W> {
         zip(&self.tiles, offsets)
     }
 
+    fn grid_preview_target_size(&self) -> Size<f64, Logical> {
+        // Use expected sizes rather than current ones, so that pending resizes (e.g. right after
+        // a tile is added to, or removed from, the column) don't produce transient grid overview
+        // layouts that snap back once the clients commit.
+        //
+        // Minimized tiles are the exception: their pending resize (the default-size configure
+        // when expelling out of a multi-window column) can stay un-acked indefinitely, since the
+        // client may have stopped rendering. The surface draws at the committed size, so size the
+        // grid cell from the committed size too; when the ack does come in, update_window()
+        // recomputes the grid and the rearrange animation carries the cell to the new size.
+        let gaps = self.options.layout.gaps;
+        let tabbed = self.display_mode == ColumnDisplay::Tabbed;
+
+        let mut width = 0.0_f64;
+        let mut height = 0.0_f64;
+        for (idx, tile) in self.tiles.iter().enumerate() {
+            let size = if tile.window().is_minimized() {
+                tile.tile_size()
+            } else {
+                tile.tile_expected_or_current_size()
+            };
+            width = width.max(size.w);
+            if tabbed {
+                height = height.max(size.h);
+            } else {
+                if idx > 0 {
+                    height += gaps;
+                }
+                height += size.h;
+            }
+        }
+
+        Size::from((width.max(1.), height.max(1.)))
+    }
+
     fn tiles_mut(&mut self) -> impl Iterator<Item = (&mut Tile<W>, Point<f64, Logical>)> + '_ {
         let offsets = self.tile_offsets_iter(self.data.iter().copied());
         zip(&mut self.tiles, offsets)
@@ -5467,11 +6465,13 @@ impl<W: LayoutElement> Column<W> {
         let (first, rest) = self.tiles.split_at(self.active_tile_idx);
         let (active, rest) = rest.split_at(1);
 
-        let active = active.iter().map(|tile| (tile, true));
+        let active = active
+            .iter()
+            .map(|tile| (tile, !tile.window().is_minimized()));
 
         let rest_visible = self.display_mode != ColumnDisplay::Tabbed;
         let rest = first.iter().chain(rest);
-        let rest = rest.map(move |tile| (tile, rest_visible));
+        let rest = rest.map(move |tile| (tile, rest_visible && !tile.window().is_minimized()));
 
         let tiles = active.chain(rest);
         zip(tiles, offsets).map(|((tile, visible), pos)| (tile, pos, visible))
@@ -5578,10 +6578,14 @@ impl<W: LayoutElement> Column<W> {
             assert!(Rc::ptr_eq(&self.options, &tile.options));
             assert_eq!(self.clock, tile.clock);
             assert_eq!(self.scale, tile.scale());
-            assert_eq!(
-                self.pending_sizing_mode(),
-                tile.window().pending_sizing_mode()
-            );
+            // Minimized tiles receive no configures, so their pending sizing mode may lag
+            // behind column changes until they are restored.
+            if !tile.window().is_minimized() {
+                assert_eq!(
+                    self.pending_sizing_mode(),
+                    tile.window().pending_sizing_mode()
+                );
+            }
             assert_eq!(self.view_size, tile.view_size());
             tile.verify_invariants();
 
@@ -5599,6 +6603,12 @@ impl<W: LayoutElement> Column<W> {
 
             if let WindowHeight::Preset(idx) = data.height {
                 assert!(self.options.layout.preset_window_heights.len() > idx);
+            }
+
+            // Minimized tiles keep their pre-minimize size and receive no configures, so
+            // their requested size may predate config changes and they occupy no height.
+            if tile.window().is_minimized() {
+                continue;
             }
 
             let requested_size = tile.window().requested_size().unwrap();
@@ -5626,14 +6636,17 @@ impl<W: LayoutElement> Column<W> {
             total_min_height += min_tile_height;
         }
 
+        // Minimized tiles occupy no height and no gap, so gap accounting follows the
+        // visible tile count, matching update_tile_sizes_with_transaction.
+        let visible_count = self.visible_tile_indices().count();
         if !is_tabbed
-            && tile_count > 1
+            && visible_count > 1
             && self.scale.round() == self.scale
             && working_size.h.round() == working_size.h
             && gaps.round() == gaps
         {
-            total_height += gaps * (tile_count + 1) as f64 + extra_size.h;
-            total_min_height += gaps * (tile_count + 1) as f64 + extra_size.h;
+            total_height += gaps * (visible_count + 1) as f64 + extra_size.h;
+            total_min_height += gaps * (visible_count + 1) as f64 + extra_size.h;
             let max_height = f64::max(total_min_height, working_size.h);
             assert!(
                 total_height <= max_height,

@@ -484,6 +484,9 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                     Event::WindowUrgencyChanged { id, urgent } => {
                         println!("Window {id}: urgency changed to {urgent}");
                     }
+                    Event::WindowMinimizedChanged { id, is_minimized } => {
+                        println!("Window {id}: minimized changed to {is_minimized}");
+                    }
                     Event::WindowLayoutsChanged { changes } => {
                         println!("Window layouts changed: {changes:?}");
                     }
@@ -726,6 +729,11 @@ fn print_window(window: &Window) {
     println!(
         "  Is floating: {}",
         if window.is_floating { "yes" } else { "no" }
+    );
+
+    println!(
+        "  Is minimized: {}",
+        if window.is_minimized { "yes" } else { "no" }
     );
 
     if let Some(pid) = window.pid {
