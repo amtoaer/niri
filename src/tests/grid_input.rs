@@ -487,6 +487,60 @@ fn set_up_mod_tap(config: &str) -> (Fixture, ClientId) {
     (f, id)
 }
 
+fn ipc_overview_open(f: &mut Fixture) -> bool {
+    f.niri().ipc_server.as_ref().unwrap().is_overview_open()
+}
+
+#[test]
+fn grid_reports_overview_until_the_last_grid_closes() {
+    let (mut f, id, ..) = set_up_per_monitor();
+    f.roundtrip(id);
+    assert!(ipc_overview_open(&mut f));
+    assert!(!f.niri().layout.is_overview_open());
+
+    f.niri_focus_output(2);
+    f.roundtrip(id);
+    assert!(!f.niri().layout.is_grid_overview_open());
+    assert!(ipc_overview_open(&mut f));
+
+    tap_key(&mut f, id, "LWIN");
+    assert!(f.niri().layout.is_grid_overview_open());
+    tap_key(&mut f, id, "LWIN");
+    assert!(!f.niri().layout.is_grid_overview_open());
+    assert!(ipc_overview_open(&mut f));
+
+    f.niri_focus_output(1);
+    tap_key(&mut f, id, "LWIN");
+    assert!(!ipc_overview_open(&mut f));
+}
+
+#[test]
+fn grid_reporting_can_be_changed_while_open() {
+    let (mut f, id) = set_up_mod_tap("");
+    tap_key(&mut f, id, "LWIN");
+    assert!(ipc_overview_open(&mut f));
+
+    let config = Config::parse_mem("grid-overview { report-as-overview false; }").unwrap();
+    f.niri_state().reload_config(Ok(config));
+    f.roundtrip(id);
+    assert!(f.niri().layout.is_grid_overview_open());
+    assert!(!ipc_overview_open(&mut f));
+
+    f.niri().layout.open_overview();
+    f.roundtrip(id);
+    assert!(ipc_overview_open(&mut f));
+
+    // After re-enabling reporting, closing just the ordinary overview keeps IPC open.
+    let config = Config::parse_mem("grid-overview { report-as-overview true; }").unwrap();
+    f.niri_state().reload_config(Ok(config));
+    f.niri().layout.close_overview();
+    f.roundtrip(id);
+    assert!(ipc_overview_open(&mut f));
+
+    tap_key(&mut f, id, "LWIN");
+    assert!(!ipc_overview_open(&mut f));
+}
+
 #[test]
 fn bundled_overview_and_minimize_bindings() {
     let (mut f, id) = set_up_mod_tap(include_str!("../../resources/default-config.kdl"));

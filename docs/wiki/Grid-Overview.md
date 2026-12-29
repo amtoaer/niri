@@ -51,6 +51,18 @@ grid-overview {
 
 ## IPC
 
+By default, `niri msg overview-state` reports the overview as open while the ordinary overview or a grid on any monitor is open. Clients receive `OverviewOpenedOrClosed` when this combined state changes. The state is global even with `grid-all-monitors false`.
+
+This lets Dux Shell apply its **Blur on overview** setting to the grid. Other shell features that follow the overview state, such as the launcher overlay, can also activate. To report only the ordinary overview, set `report-as-overview` to `false`.
+
+```kdl
+grid-overview {
+    report-as-overview false
+}
+```
+
+The actions for the two views stay separate. Use `close-grid-overview` to close the grid and `close-overview` to close the ordinary overview.
+
 Run `niri msg action toggle-grid-overview`, `open-grid-overview` or `close-grid-overview` to control the grid. The actions `minimize-window`, `unminimize-window` and `toggle-window-minimized` also accept `--id`. Use `niri msg --json windows` to read `is_minimized`. Event stream clients can follow `WindowMinimizedChanged`.
 
 ## Shake to enlarge the cursor

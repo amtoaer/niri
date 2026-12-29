@@ -172,6 +172,8 @@ pub enum Response {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Overview {
     /// Whether the overview is currently open.
+    ///
+    /// Includes grids on any monitor when `report-as-overview` is enabled (the default).
     pub is_open: bool,
 }
 
@@ -2088,7 +2090,7 @@ pub enum Event {
         /// Index of the newly active layout.
         idx: u8,
     },
-    /// The overview was opened or closed.
+    /// The global overview state changed. See [`Overview::is_open`].
     OverviewOpenedOrClosed {
         /// The new state of the overview.
         is_open: bool,

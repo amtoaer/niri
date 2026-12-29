@@ -232,6 +232,8 @@ pub struct GridOverview {
     pub grid_all_monitors: bool,
     pub four_finger_swipe: bool,
     pub default_mod_action: bool,
+    /// Include the grid in the overview state reported to IPC clients.
+    pub report_as_overview: bool,
     pub minimized_highlight: GridMinimizedHighlight,
 }
 
@@ -378,6 +380,7 @@ impl Default for GridOverview {
             grid_all_monitors: true,
             four_finger_swipe: false,
             default_mod_action: true,
+            report_as_overview: true,
             minimized_highlight: GridMinimizedHighlight::default(),
         }
     }
@@ -522,6 +525,8 @@ pub struct GridOverviewPart {
     pub four_finger_swipe: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub default_mod_action: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub report_as_overview: Option<bool>,
     #[knuffel(child)]
     pub minimized_highlight: Option<GridMinimizedHighlightPart>,
 }
@@ -554,6 +559,9 @@ impl MergeWith<GridOverviewPart> for GridOverview {
         }
         if let Some(default_mod_action) = part.default_mod_action {
             self.default_mod_action = default_mod_action;
+        }
+        if let Some(report_as_overview) = part.report_as_overview {
+            self.report_as_overview = report_as_overview;
         }
         merge!((self, part), minimized_highlight);
     }

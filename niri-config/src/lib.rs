@@ -2486,6 +2486,7 @@ mod tests {
                 grid_all_monitors: true,
                 four_finger_swipe: false,
                 default_mod_action: true,
+                report_as_overview: true,
                 minimized_highlight: GridMinimizedHighlight {
                     off: false,
                     color: Color {

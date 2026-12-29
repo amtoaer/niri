@@ -71,6 +71,11 @@ struct EventStreamSender {
 }
 
 impl IpcServer {
+    #[cfg(test)]
+    pub fn is_overview_open(&self) -> bool {
+        self.event_stream_state.borrow().overview.is_open
+    }
+
     /// The active window of the focused workspace, as last sent over the event stream.
     #[cfg(test)]
     pub fn focused_workspace_active_window(&self) -> Option<u64> {
@@ -832,7 +837,12 @@ impl State {
 
         let mut state = server.event_stream_state.borrow_mut();
         let state = &mut state.overview;
-        let is_open = self.niri.layout.is_overview_open();
+
+        // IPC has one global overview state. Moving focus between monitors must not toggle it.
+        let layout = &self.niri.layout;
+        let is_open = layout.is_overview_open()
+            || (self.niri.config.borrow().grid_overview.report_as_overview
+                && layout.is_grid_overview_open_on_any_monitor());
 
         if state.is_open == is_open {
             return;

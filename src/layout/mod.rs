@@ -6350,6 +6350,11 @@ impl<W: LayoutElement> Layout<W> {
         self.grid_overview_open_in_scope()
     }
 
+    /// Includes grids on unfocused monitors even with `grid-all-monitors false`.
+    pub fn is_grid_overview_open_on_any_monitor(&self) -> bool {
+        self.monitors().any(Monitor::is_grid_overview_open)
+    }
+
     pub fn window_is_in_open_grid_overview(&self, id: &W::Id) -> bool {
         // A window dragged over the grid is out of the layout for the time being, but it is still
         // a grid window rather than one sitting on top of the grid (like an ignore-grid-overview
@@ -6369,19 +6374,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     fn grid_overview_open_in_scope(&self) -> bool {
-        let MonitorSet::Normal {
-            monitors,
-            active_monitor_idx,
-            ..
-        } = &self.monitor_set
-        else {
-            return false;
-        };
-
         if self.grid_all_monitors() {
-            monitors.iter().any(Monitor::is_grid_overview_open)
+            self.is_grid_overview_open_on_any_monitor()
         } else {
-            monitors[*active_monitor_idx].is_grid_overview_open()
+            self.active_monitor_ref()
+                .is_some_and(Monitor::is_grid_overview_open)
         }
     }
 
